@@ -221,7 +221,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
                     ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(22.0, 22.0)).corner_radius(5.0));
-                    ui.label(RichText::new("YTM Lite").font(k::bold(14.0)).color(TEXT));
+                    ui.label(RichText::new("EncoreTube").font(k::bold(14.0)).color(TEXT));
                 });
                 ui.add_space(12.0);
 
@@ -1526,7 +1526,7 @@ impl App {
                         discord_changed |= k::toggle(ui, &mut self.cfg.discord_enabled).changed();
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
-                    k::setting_row(ui, tr("ID d'application personnalisé"), tr("Facultatif : laisse vide pour utiliser celui de YTM Lite."), |ui| {
+                    k::setting_row(ui, tr("ID d'application personnalisé"), tr("Facultatif : laisse vide pour utiliser celui de EncoreTube."), |ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.discord_client_id).hint_text(tr("Par défaut")).desired_width(170.0));
                         discord_changed |= r.lost_focus();
                     });
@@ -1542,7 +1542,7 @@ impl App {
                 k::card(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let ytv = if self.ytdlp_version.is_empty() { "…".to_string() } else { self.ytdlp_version.clone() };
-                    k::setting_row(ui, &format!("YTM Lite {VERSION}"), &trf("yt-dlp {} · mis à jour automatiquement chaque jour", &[&ytv]), |ui| {
+                    k::setting_row(ui, &format!("EncoreTube {VERSION}"), &trf("yt-dlp {} · mis à jour automatiquement chaque jour", &[&ytv]), |ui| {
                         if k::button(ui, tr("Mettre à jour yt-dlp"), Some(Icon::Download), false).clicked() {
                             self.error = tr("Mise à jour de yt-dlp lancée…").into();
                             self.update_ytdlp();
@@ -1556,7 +1556,7 @@ impl App {
                         }
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
-                    k::setting_row(ui, tr("Mises à jour"), tr("YTM Lite vérifie chaque jour s'il existe une nouvelle version."), |ui| {
+                    k::setting_row(ui, tr("Mises à jour"), tr("EncoreTube vérifie chaque jour s'il existe une nouvelle version."), |ui| {
                         if self.update.is_some() {
                             if k::button(ui, if self.updating { tr("Installation…") } else { tr("Mettre à jour") }, Some(Icon::Download), true).clicked() {
                                 self.install_update();
@@ -1866,7 +1866,7 @@ impl App {
                             ui.set_width(width - 28.0);
                             ui.horizontal(|ui| {
                                 ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(16.0, 16.0)).corner_radius(3.0));
-                                ui.label(RichText::new("YTM Lite").size(12.0).color(TEXT_WEAK));
+                                ui.label(RichText::new("EncoreTube").size(12.0).color(TEXT_WEAK));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     k::kbd(ui, tr("Échap"));
                                     ui.label(RichText::new(tr("Fermer")).size(12.0).color(TEXT_FAINT));
@@ -1908,7 +1908,7 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.label(RichText::new(tr("YTM Lite s'est fermé suite à une erreur")).font(k::bold(18.0)).color(TEXT));
+                ui.label(RichText::new(tr("EncoreTube s'est fermé suite à une erreur")).font(k::bold(18.0)).color(TEXT));
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(tr("Tu peux envoyer un rapport anonyme pour aider à corriger le problème. Il contient la version, le système et le message d'erreur : ni nom, ni compte, ni cookies."))
@@ -1978,7 +1978,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(44.0, 44.0)).corner_radius(10.0));
                 ui.add_space(14.0);
-                ui.label(RichText::new(tr("Bienvenue dans YTM Lite")).font(k::bold(22.0)).color(TEXT));
+                ui.label(RichText::new(tr("Bienvenue dans EncoreTube")).font(k::bold(22.0)).color(TEXT));
                 ui.add_space(2.0);
                 ui.label(RichText::new(tr("Un lecteur YouTube Music léger, avec fondu enchaîné.")).color(TEXT_WEAK));
                 ui.add_space(16.0);

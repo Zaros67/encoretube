@@ -1,5 +1,5 @@
 [package]
-name = "ytm-lite"
+name = "encoretube"
 version = "1.0.0"
 edition = "2021"
 description = "Client YouTube Music léger pour Windows, avec fondu enchaîné"

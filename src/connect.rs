@@ -1,4 +1,4 @@
-//! Réception de la session envoyée par l'extension « YTM Lite Connect » (Chrome, Edge…).
+//! Réception de la session envoyée par l'extension « EncoreTube Connect » (Chrome, Edge…).
 //! Écoute uniquement sur 127.0.0.1 et n'accepte que les requêtes venant d'une extension.
 
 use serde::Deserialize;
@@ -127,7 +127,7 @@ fn write(cookies: &[Cookie]) -> Result<bool, String> {
     let path = crate::config::base_dir().join("cookies.txt");
     let new = !path.exists();
     let far = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 365 * 86_400;
-    let mut out = String::from("# Netscape HTTP Cookie File\n# Écrit par YTM Lite (extension YTM Lite Connect)\n\n");
+    let mut out = String::from("# Netscape HTTP Cookie File\n# Écrit par EncoreTube (extension EncoreTube Connect)\n\n");
     for c in yt {
         let domain = if c.domain.starts_with('.') { c.domain.clone() } else { format!(".{}", c.domain) };
         let prefix = if c.http_only { "#HttpOnly_" } else { "" };

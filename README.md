@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon256.png" width="112" alt="Icône YTM Lite">
+  <img src="assets/icon256.png" width="112" alt="Icône EncoreTube">
 </p>
 
-<h1 align="center">YTM Lite</h1>
+<h1 align="center">EncoreTube</h1>
 
 <p align="center">
   <b>Un lecteur YouTube Music léger pour Windows, avec un vrai fondu enchaîné.</b><br>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/home.png" width="860" alt="Écran d'accueil de YTM Lite">
+  <img src="docs/home.png" width="860" alt="Écran d'accueil de EncoreTube">
 </p>
 
 <p align="center"><a href="#english">English below</a></p>
@@ -26,9 +26,9 @@
 
 ## Pourquoi
 
-Presque tous les clients YouTube Music pour PC embarquent un navigateur complet : plusieurs processus et 500 Mo de RAM pour écouter de la musique, et toujours pas de fondu enchaîné. YTM Lite garde l'essentiel, ajoute ce qui manque, et tourne en tâche de fond sans qu'on y pense.
+Presque tous les clients YouTube Music pour PC embarquent un navigateur complet : plusieurs processus et 500 Mo de RAM pour écouter de la musique, et toujours pas de fondu enchaîné. EncoreTube garde l'essentiel, ajoute ce qui manque, et tourne en tâche de fond sans qu'on y pense.
 
-| | Client Electron classique | YTM Lite |
+| | Client Electron classique | EncoreTube |
 |---|---|---|
 | Mémoire | ~500 Mo, plusieurs processus | **~90 Mo**, un processus |
 | Fondu enchaîné | non | **oui, réglable 0 à 12 s, intelligent** |
@@ -88,9 +88,9 @@ Presque tous les clients YouTube Music pour PC embarquent un navigateur complet 
 
 ## Installation
 
-1. Télécharge `YTM-Lite-windows-x64.zip` dans les [Releases](../../releases).
+1. Télécharge `EncoreTube-windows-x64.zip` dans les [Releases](../../releases).
 2. Dézippe le dossier où tu veux : l'appli est portable, tout reste dans son dossier.
-3. Lance `ytm-lite.exe`.
+3. Lance `encoretube.exe`.
 
 Au premier lancement, l'appli télécharge seule ce dont elle a besoin dans son sous-dossier `tools\` : [yt-dlp](https://github.com/yt-dlp/yt-dlp) et [Deno](https://deno.com) (le moteur JavaScript dont yt-dlp a besoin). yt-dlp est ensuite mis à jour automatiquement chaque jour, et l'appli elle-même vérifie chaque jour s'il existe une nouvelle version.
 
@@ -101,11 +101,11 @@ Sans compte, la recherche et l'écoute fonctionnent. Pour ta bibliothèque, tes 
 <details>
 <summary>Si Google refuse la fenêtre de connexion</summary>
 
-**Extension Chrome / Edge « YTM Lite Connect »** (session toujours à jour) :
+**Extension Chrome / Edge « EncoreTube Connect »** (session toujours à jour) :
 
 1. Réglages → **Extension Chrome / Edge** → *Ouvrir le dossier*.
 2. Dans `chrome://extensions` (ou `edge://extensions`), active le **Mode développeur**, puis **Charger l'extension non empaquetée** et choisis ce dossier.
-3. Connecte-toi sur music.youtube.com dans ce navigateur. L'extension transmet ta session à YTM Lite **uniquement sur ce PC** (127.0.0.1), et à nouveau à chaque renouvellement par Google.
+3. Connecte-toi sur music.youtube.com dans ce navigateur. L'extension transmet ta session à EncoreTube **uniquement sur ce PC** (127.0.0.1), et à nouveau à chaque renouvellement par Google.
 
 **Méthode manuelle** :
 
@@ -147,8 +147,8 @@ L'appli sollicite YouTube au rythme d'une écoute normale : un téléchargement 
 | `blocked.json` | Versions de remplacement des titres bloqués |
 | `cache\` | Audio (temporaire, ou cache persistant si activé) |
 | `tools\` | yt-dlp et Deno |
-| `extension-chrome\` | Extension « YTM Lite Connect » |
-| `ytm-lite.log` | Journal |
+| `extension-chrome\` | Extension « EncoreTube Connect » |
+| `encoretube.log` | Journal |
 
 </details>
 
@@ -159,7 +159,7 @@ L'appli sollicite YouTube au rythme d'une écoute normale : un téléchargement 
 - **Plus rien ne se charge, erreur 403** : Réglages → À propos → **Mettre à jour yt-dlp**.
 - **Les titres likés ne se chargent plus** : Réglages → **Reconnecter**.
 - **Un titre est « indisponible »** : il est bloqué ou supprimé et aucune autre version n'a été trouvée.
-- Le détail des erreurs est dans `ytm-lite.log`.
+- Le détail des erreurs est dans `encoretube.log`.
 
 </details>
 
@@ -168,20 +168,20 @@ L'appli sollicite YouTube au rythme d'une écoute normale : un téléchargement 
 Prérequis : [Rust](https://rustup.rs) et les outils de compilation C++ de Visual Studio (Build Tools). Sous Windows, `installer-et-compiler.bat` vérifie et installe tout, puis compile.
 
 ```powershell
-git clone https://github.com/Zaros67/ytm-lite
-cd ytm-lite
+git clone https://github.com/Zaros67/encoretube
+cd encoretube
 cargo build --release
 ```
 
-L'exécutable est dans `target\release\ytm-lite.exe`. Pour tester l'interface sans réseau : `YTM_DEMO=1`.
+L'exécutable est dans `target\release\encoretube.exe`. Pour tester l'interface sans réseau : `YTM_DEMO=1`.
 
-Publier une version : pousser un tag `vX.Y.Z`. GitHub Actions compile l'exe et attache `YTM-Lite-windows-x64.zip` à la release, et les applis installées le proposent en mise à jour.
+Publier une version : pousser un tag `vX.Y.Z`. GitHub Actions compile l'exe et attache `EncoreTube-windows-x64.zip` à la release, et les applis installées le proposent en mise à jour.
 
 **Briques utilisées** : [egui](https://github.com/emilk/egui) (interface), [rodio](https://github.com/RustAudio/rodio) / [Symphonia](https://github.com/pdeljanov/Symphonia) (audio), [souvlaki](https://github.com/Sinono3/souvlaki) (contrôles média), [tray-icon](https://github.com/tauri-apps/tray-icon), [wry](https://github.com/tauri-apps/wry) (connexion Google), [discord-rich-presence](https://github.com/vionya/discord-rich-presence), [yt-dlp](https://github.com/yt-dlp/yt-dlp). Police [Inter](https://rsms.me/inter/) (SIL Open Font License).
 
 ## Avertissement
 
-YTM Lite est un projet personnel **non officiel**, sans lien avec YouTube ni Google. Il s'appuie sur yt-dlp et sur l'API interne de YouTube Music, qui peuvent changer à tout moment. Les fichiers audio ne servent qu'à la lecture (cache) : pas de téléchargement ni d'export. Utilise-le dans le respect des conditions d'utilisation de YouTube.
+EncoreTube est un projet personnel **non officiel**, sans lien avec YouTube ni Google. Il s'appuie sur yt-dlp et sur l'API interne de YouTube Music, qui peuvent changer à tout moment. Les fichiers audio ne servent qu'à la lecture (cache) : pas de téléchargement ni d'export. Utilise-le dans le respect des conditions d'utilisation de YouTube.
 
 ## Licence
 
@@ -193,7 +193,7 @@ YTM Lite est un projet personnel **non officiel**, sans lien avec YouTube ni Goo
 
 ## English
 
-**YTM Lite** is a lightweight, native YouTube Music player for Windows, written in Rust (egui + rodio): no Electron, no embedded browser, about 90 MB of RAM.
+**EncoreTube** is a lightweight, native YouTube Music player for Windows, written in Rust (egui + rodio): no Electron, no embedded browser, about 90 MB of RAM.
 
 - **Automix**: beat-matched transitions (tempo and beats aligned, length in whole bars), with *Fade*, *Blend* (bass swap) or *Rise* styles, and **smart shuffle** that favours close tempos
 - **Real crossfade** (0–12 s), smart crossfade that trims silences, **loudness leveling**
@@ -205,7 +205,7 @@ YTM Lite est un projet personnel **non officiel**, sans lien avec YouTube ni Goo
 - **Discord Rich Presence** out of the box, auto-updates, opt-in anonymous crash reports
 - Interface in **English and French** (follows Windows, or pick it in Settings)
 
-**Install**: download `YTM-Lite-windows-x64.zip` from [Releases](../../releases), unzip, run `ytm-lite.exe`. It fetches yt-dlp and Deno by itself, and opens the Google sign-in window on first launch.
+**Install**: download `EncoreTube-windows-x64.zip` from [Releases](../../releases), unzip, run `encoretube.exe`. It fetches yt-dlp and Deno by itself, and opens the Google sign-in window on first launch.
 
 **Shortcuts**: `Space` play/pause · `←`/`→` seek 5 s · `Ctrl`+`←`/`→` previous/next · `Ctrl`+`↑`/`↓` volume · `L` like · `M` mini player · `Ctrl`+`K` command palette.
 

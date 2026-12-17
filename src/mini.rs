@@ -33,7 +33,7 @@ impl Mini {
 
     pub fn builder(icon: Arc<egui::IconData>) -> egui::ViewportBuilder {
         egui::ViewportBuilder::default()
-            .with_title("YTM Lite")
+            .with_title("EncoreTube")
             .with_inner_size([380.0, 96.0])
             .with_resizable(false)
             .with_decorations(false)
@@ -147,7 +147,7 @@ impl Mini {
             // Coin haut droit : agrandir (retour à la grande fenêtre) et fermer
             let er = Rect::from_center_size(egui::pos2(right - 38.0, rect.top() + 13.0), egui::vec2(16.0, 16.0));
             let cr = Rect::from_center_size(egui::pos2(right - 16.0, rect.top() + 13.0), egui::vec2(16.0, 16.0));
-            let expand = ui.interact(er, ui.scope_id().with(("mini", "expand")), Sense::click()).on_hover_text(crate::i18n::tr("Ouvrir YTM Lite"));
+            let expand = ui.interact(er, ui.scope_id().with(("mini", "expand")), Sense::click()).on_hover_text(crate::i18n::tr("Ouvrir EncoreTube"));
             let close = ui.interact(cr, ui.scope_id().with(("mini", "close")), Sense::click()).on_hover_text(crate::i18n::tr("Fermer"));
             let p = ui.painter();
             k::paint_icon_at(p, er.shrink(2.0), Icon::Mini, if expand.hovered() { TEXT } else { TEXT_WEAK });

@@ -18,7 +18,7 @@ pub fn acquire() -> Instance {
     match TcpListener::bind(addr) {
         Ok(l) => Instance::Primary(Some(l)),
         Err(_) => {
-            // Le port est pris : est-ce bien YTM Lite qui répond ?
+            // Le port est pris : est-ce bien EncoreTube qui répond ?
             if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
                 let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
                 if s.write_all(HELLO).is_ok() {

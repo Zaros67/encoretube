@@ -1,10 +1,10 @@
-﻿YTM Lite - lecteur YouTube Music léger
+﻿EncoreTube - lecteur YouTube Music léger
 =======================================
 
 INSTALLATION
-1. Dézippe le dossier YTM-Lite où tu veux, par exemple dans Documents
+1. Dézippe le dossier EncoreTube où tu veux, par exemple dans Documents
    (pas dans "Program Files" : l'appli range ses réglages à côté d'elle).
-2. Double-clique sur ytm-lite.exe.
+2. Double-clique sur encoretube.exe.
 3. Si Windows affiche "Windows a protégé votre ordinateur" :
    clique sur "Informations complémentaires" puis "Exécuter quand même".
    (Normal : l'appli n'est pas signée par un éditeur payant.)
@@ -25,6 +25,6 @@ UTILISATION
 
 IMPORTANT
 - Le fichier cookies.txt créé dans le dossier donne accès à ton compte Google :
-  ne le partage jamais, et ne donne jamais ton dossier YTM-Lite à quelqu'un.
+  ne le partage jamais, et ne donne jamais ton dossier EncoreTube à quelqu'un.
 
 Détails complets : README.md

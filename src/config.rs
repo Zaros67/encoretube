@@ -78,7 +78,7 @@ pub struct Config {
     pub smart_shuffle: bool,
     /// Afficher « Écoute… » sur Discord
     pub discord_enabled: bool,
-    /// ID d'application Discord personnalisé (vide = celui de YTM Lite)
+    /// ID d'application Discord personnalisé (vide = celui de EncoreTube)
     pub discord_client_id: String,
     /// Chemin de yt-dlp (vide = yt-dlp.exe à côté de l'appli, sinon celui du PATH)
     pub ytdlp_path: String,
@@ -143,7 +143,7 @@ fn config_path() -> PathBuf {
     base_dir().join("config.json")
 }
 
-/// Application Discord de YTM Lite (identifiant public, pas un secret).
+/// Application Discord de EncoreTube (identifiant public, pas un secret).
 pub const DEFAULT_DISCORD_ID: &str = "1581332544635412552";
 
 impl Config {
@@ -187,12 +187,12 @@ pub fn today() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0)
 }
 
-/// Journal des erreurs (ytm-lite.log à côté de l'appli, limité à ~512 Ko)
+/// Journal des erreurs (encoretube.log à côté de l'appli, limité à ~512 Ko)
 pub fn log(msg: &str) {
     use std::io::Write;
-    let path = base_dir().join("ytm-lite.log");
+    let path = base_dir().join("encoretube.log");
     if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
-        let _ = std::fs::rename(&path, base_dir().join("ytm-lite.old.log"));
+        let _ = std::fs::rename(&path, base_dir().join("encoretube.old.log"));
     }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

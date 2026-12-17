@@ -90,7 +90,7 @@ fn main() -> eframe::Result {
         config::log(&format!("PLANTAGE : {info}"));
         crash::record(info);
     }));
-    // Test du rapporteur : ytm-lite.exe --crash-test plante volontairement après 4 s
+    // Test du rapporteur : encoretube.exe --crash-test plante volontairement après 4 s
     if std::env::args().any(|a| a == "--crash-test") {
         std::thread::Builder::new()
             .name("test".into())
@@ -102,15 +102,15 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("YTM Lite")
-            .with_app_id("ytm-lite")
+            .with_title("EncoreTube")
+            .with_app_id("encoretube")
             .with_inner_size(demo_size().unwrap_or([1180.0, 720.0]))
             .with_min_inner_size([820.0, 520.0])
             .with_icon(app_icon(64)),
         persist_window: true,
         ..Default::default()
     };
-    let r = eframe::run_native("YTM Lite", options, Box::new(move |cc| Ok(Box::new(App::new(cc, lock)))));
+    let r = eframe::run_native("EncoreTube", options, Box::new(move |cc| Ok(Box::new(App::new(cc, lock)))));
     if let Err(e) = &r {
         config::log(&format!("Erreur fatale : {e}"));
         crash::record_text(&format!("Erreur fatale : {e}"));
@@ -139,17 +139,19 @@ mod win {
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
-    /// Ajoute / retire YTM Lite des programmes lancés avec Windows
+    /// Ajoute / retire EncoreTube des programmes lancés avec Windows
     pub fn set_autostart(on: bool, minimized: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Ancien nom de l'appli : on retire son entrée pour ne pas lancer deux fois
+        let _ = Command::new("reg").creation_flags(0x0800_0000).args(["delete", RUN_KEY, "/v", "YTM Lite", "/f"]).output();
         let mut c = Command::new("reg");
         c.creation_flags(0x0800_0000);
         if on {
             let val = format!("\"{}\"{}", exe.display(), if minimized { " --minimized" } else { "" });
-            c.args(["add", RUN_KEY, "/v", "YTM Lite", "/t", "REG_SZ", "/d", &val, "/f"]);
+            c.args(["add", RUN_KEY, "/v", "EncoreTube", "/t", "REG_SZ", "/d", &val, "/f"]);
         } else {
-            c.args(["delete", RUN_KEY, "/v", "YTM Lite", "/f"]);
+            c.args(["delete", RUN_KEY, "/v", "EncoreTube", "/f"]);
         }
         let out = c.output().map_err(|e| e.to_string())?;
         if out.status.success() || !on { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
@@ -365,7 +367,7 @@ impl App {
         // Outils (yt-dlp, Deno) : recherche et téléchargement en arrière-plan
         let (job_tx, job_rx) = channel();
 
-        // Extension « YTM Lite Connect » : dossier à charger dans Chrome + réception de la session
+        // Extension « EncoreTube Connect » : dossier à charger dans Chrome + réception de la session
         connect::install_extension_files();
         {
             let (tx, ctx) = (job_tx.clone(), cc.egui_ctx.clone());
@@ -506,7 +508,7 @@ impl App {
             }
             app.show_lyrics = std::env::var("YTM_LYRICS").is_ok();
             if std::env::var("YTM_CRASH").is_ok() {
-                app.crash_report = Some("YTM Lite 1.0.0 · windows x86_64\nPanique dans « lecteur » : index out of bounds\nÀ : src/player.rs:412\n\n--- Fin du journal ---\n[1797107286] Sortie audio changée : bascule".into());
+                app.crash_report = Some("EncoreTube 1.0.0 · windows x86_64\nPanique dans « lecteur » : index out of bounds\nÀ : src/player.rs:412\n\n--- Fin du journal ---\n[1797107286] Sortie audio changée : bascule".into());
             }
         } else if !app.yt.has_cookies() {
             app.show_welcome = true;
@@ -630,10 +632,10 @@ impl App {
                     let manual = std::mem::take(&mut self.update_manual);
                     match r {
                         Ok(Some(info)) => {
-                            self.error = trf("YTM Lite {} est disponible.", &[&info.version]);
+                            self.error = trf("EncoreTube {} est disponible.", &[&info.version]);
                             self.update = Some(info);
                         }
-                        Ok(None) if manual => self.error = tr("YTM Lite est à jour.").into(),
+                        Ok(None) if manual => self.error = tr("EncoreTube est à jour.").into(),
                         Err(e) if manual => self.error = trf("Vérification impossible : {}", &[&e]),
                         _ => {}
                     }
@@ -1093,7 +1095,7 @@ fn build_tray(tx: Sender<Cmd>, hwnd: Option<isize>, ctx: egui::Context) -> Optio
     let icon = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).ok()?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("YTM Lite")
+        .with_tooltip("EncoreTube")
         .with_icon(icon)
         .with_menu_on_left_click(false)
         .build()

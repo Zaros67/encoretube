@@ -1085,6 +1085,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoretube"
+version = "1.0.0"
+dependencies = [
+ "discord-rich-presence",
+ "eframe",
+ "image",
+ "raw-window-handle",
+ "rodio",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "souvlaki",
+ "tray-icon",
+ "ureq",
+ "windows",
+ "windows-sys 0.59.0",
+ "winit",
+ "winresource",
+ "wry",
+ "zip",
+]
+
+[[package]]
 name = "enumn"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5263,29 +5286,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "ytm-lite"
-version = "1.0.0"
-dependencies = [
- "discord-rich-presence",
- "eframe",
- "image",
- "raw-window-handle",
- "rodio",
- "serde",
- "serde_json",
- "sha1_smol",
- "souvlaki",
- "tray-icon",
- "ureq",
- "windows",
- "windows-sys 0.59.0",
- "winit",
- "winresource",
- "wry",
- "zip",
 ]
 
 [[package]]

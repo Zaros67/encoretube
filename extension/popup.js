@@ -1,14 +1,14 @@
 const el = document.getElementById("status");
 const MESSAGES = {
   notLoggedIn: ['Connecte-toi d\'abord sur <a href="https://music.youtube.com" target="_blank">music.youtube.com</a>, puis reviens ici.', "warn"],
-  appClosed: ["YTM Lite n'est pas ouvert. Lance l'appli, puis clique sur « Envoyer à YTM Lite ».", "warn"],
-  refused: ["YTM Lite a refusé la session. Mets l'appli à jour.", "warn"],
+  appClosed: ["EncoreTube n'est pas ouvert. Lance l'appli, puis clique sur « Envoyer à EncoreTube ».", "warn"],
+  refused: ["EncoreTube a refusé la session. Mets l'appli à jour.", "warn"],
 };
 
 function show(state) {
   if (!state) return;
   if (state.ok) {
-    el.textContent = "✓ YTM Lite est connecté à ton compte. Ça reste à jour tout seul.";
+    el.textContent = "✓ EncoreTube est connecté à ton compte. Ça reste à jour tout seul.";
     el.className = "ok";
   } else {
     const [html, cls] = MESSAGES[state.reason] || ["Erreur inconnue.", "warn"];

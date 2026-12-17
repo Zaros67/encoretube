@@ -42,7 +42,7 @@ fn scrub(s: &str) -> String {
 }
 
 fn log_tail(n: usize) -> String {
-    let text = std::fs::read_to_string(crate::config::base_dir().join("ytm-lite.log")).unwrap_or_default();
+    let text = std::fs::read_to_string(crate::config::base_dir().join("encoretube.log")).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
@@ -63,7 +63,7 @@ pub fn record(info: &std::panic::PanicHookInfo) {
 /// Erreur fatale hors panique (fenêtre impossible à créer, etc.)
 pub fn record_text(what: &str) {
     let report = format!(
-        "YTM Lite {} · {} {}\n{}\n\n--- Fin du journal ---\n{}",
+        "EncoreTube {} · {} {}\n{}\n\n--- Fin du journal ---\n{}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -93,7 +93,7 @@ pub fn send(report: &str) -> Result<(), String> {
         body.truncate(cut);
     }
     ureq::post(&format!("https://ntfy.sh/{NTFY_TOPIC}"))
-        .header("Title", &format!("YTM Lite {} : plantage", env!("CARGO_PKG_VERSION")))
+        .header("Title", &format!("EncoreTube {} : plantage", env!("CARGO_PKG_VERSION")))
         .header("Tags", "boom")
         .header("Priority", "high")
         .send(body.as_bytes())

@@ -1252,7 +1252,7 @@ fn create_media_controls(hwnd: Option<isize>, tx: Sender<Cmd>) -> Option<MediaCo
     #[cfg(not(windows))]
     let hwnd = hwnd.map(|_| std::ptr::null_mut());
 
-    let cfg = PlatformConfig { display_name: "YTM Lite", dbus_name: "ytm_lite", hwnd };
+    let cfg = PlatformConfig { display_name: "EncoreTube", dbus_name: "encoretube", hwnd };
     let mut controls = MediaControls::new(cfg).ok()?;
     let tx = Mutex::new(tx);
     controls

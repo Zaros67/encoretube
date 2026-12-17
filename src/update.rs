@@ -5,8 +5,8 @@ use serde_json::Value;
 use std::io::Read;
 
 /// Dépôt GitHub des versions publiées
-pub const REPO: &str = "Zaros67/ytm-lite";
-const ASSET: &str = "YTM-Lite-windows-x64.zip";
+pub const REPO: &str = "Zaros67/encoretube";
+const ASSET: &str = "EncoreTube-windows-x64.zip";
 
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
@@ -23,7 +23,7 @@ fn newer(remote: &str, local: &str) -> bool {
 /// Renvoie la nouvelle version si elle existe (None si à jour ou dépôt pas encore publié)
 pub fn check(current: &str) -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = match ureq::get(&url).header("User-Agent", "ytm-lite").header("Accept", "application/vnd.github+json").call() {
+    let mut resp = match ureq::get(&url).header("User-Agent", "encoretube").header("Accept", "application/vnd.github+json").call() {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(404)) => return Ok(None), // pas encore de version publiée
         Err(e) => return Err(e.to_string()),
@@ -43,14 +43,14 @@ pub fn check(current: &str) -> Result<Option<UpdateInfo>, String> {
 
 /// Télécharge la nouvelle version et remplace l'exe. L'appel suivant à `relaunch` redémarre l'appli.
 pub fn install(info: &UpdateInfo) -> Result<(), String> {
-    let mut resp = ureq::get(&info.url).header("User-Agent", "ytm-lite").call().map_err(|e| e.to_string())?;
+    let mut resp = ureq::get(&info.url).header("User-Agent", "encoretube").call().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     resp.body_mut().with_config().limit(200 * 1024 * 1024).reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let name = (0..zip.len())
         .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
-        .find(|n| n.ends_with("ytm-lite.exe"))
-        .ok_or("ytm-lite.exe absent de l'archive")?;
+        .find(|n| n.ends_with("encoretube.exe"))
+        .ok_or("encoretube.exe absent de l'archive")?;
     let mut exe_bytes = Vec::new();
     zip.by_name(&name).map_err(|e| e.to_string())?.read_to_end(&mut exe_bytes).map_err(|e| e.to_string())?;
     if exe_bytes.len() < 1_000_000 {
@@ -59,8 +59,8 @@ pub fn install(info: &UpdateInfo) -> Result<(), String> {
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("dossier de l'appli introuvable")?;
-    let new = dir.join("ytm-lite.new.exe");
-    let old = dir.join("ytm-lite.old.exe");
+    let new = dir.join("encoretube.new.exe");
+    let old = dir.join("encoretube.old.exe");
     std::fs::write(&new, exe_bytes).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&old);
     // Windows permet de renommer un exe en cours d'exécution (pas de l'écraser)
@@ -82,7 +82,7 @@ pub fn relaunch() {
 /// Au démarrage : supprime l'ancienne version laissée par une mise à jour
 pub fn cleanup() {
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-        let old = dir.join("ytm-lite.old.exe");
+        let old = dir.join("encoretube.old.exe");
         for _ in 0..10 {
             if !old.exists() || std::fs::remove_file(&old).is_ok() {
                 break;

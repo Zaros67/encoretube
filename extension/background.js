@@ -1,4 +1,4 @@
-// YTM Lite Connect : envoie les cookies YouTube à YTM Lite, sur ce PC uniquement (127.0.0.1).
+// EncoreTube Connect : envoie les cookies YouTube à EncoreTube, sur ce PC uniquement (127.0.0.1).
 // Rien ne part sur Internet. Les cookies sont renvoyés dès que Google les renouvelle.
 
 const APP = "http://127.0.0.1:47392/cookies";

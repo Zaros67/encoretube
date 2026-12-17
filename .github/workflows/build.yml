@@ -22,18 +22,18 @@ jobs:
       - name: Paquet portable
         shell: pwsh
         run: |
-          $dir = "YTM-Lite"
+          $dir = "EncoreTube"
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item target/release/ytm-lite.exe $dir/
+          Copy-Item target/release/encoretube.exe $dir/
           Copy-Item README.md, LICENSE, A-LIRE.txt $dir/
-          Compress-Archive -Path $dir -DestinationPath YTM-Lite-windows-x64.zip -Force
+          Compress-Archive -Path $dir -DestinationPath EncoreTube-windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: YTM-Lite-windows-x64
-          path: YTM-Lite-windows-x64.zip
+          name: EncoreTube-windows-x64
+          path: EncoreTube-windows-x64.zip
       - name: Publication de la version
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: YTM-Lite-windows-x64.zip
+          files: EncoreTube-windows-x64.zip
           generate_release_notes: true

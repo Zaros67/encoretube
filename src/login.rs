@@ -127,7 +127,7 @@ fn write_cookies(all: &[wry::cookie::Cookie<'static>]) -> bool {
         return false;
     }
     let far = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 365 * 86_400;
-    let mut out = String::from("# Netscape HTTP Cookie File\n# Écrit par YTM Lite (connexion Google)\n\n");
+    let mut out = String::from("# Netscape HTTP Cookie File\n# Écrit par EncoreTube (connexion Google)\n\n");
     for c in yt {
         let d = c.domain().unwrap_or("youtube.com");
         let domain = if d.starts_with('.') { d.to_string() } else { format!(".{d}") };

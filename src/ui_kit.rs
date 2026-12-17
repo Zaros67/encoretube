@@ -1,4 +1,4 @@
-//! Système de design de YTM Lite, inspiré de Linear et Raycast :
+//! Système de design de EncoreTube, inspiré de Linear et Raycast :
 //! fond quasi noir, surfaces sombres à bordure fine, police Inter, une seule couleur d'accent.
 //! Tout est dessiné avec des formes simples (pas de shader).
 

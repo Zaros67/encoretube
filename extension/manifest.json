@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "YTM Lite Connect",
+  "name": "EncoreTube Connect",
   "version": "1.0.0",
-  "description": "Connecte YTM Lite à ton compte YouTube Music : envoie la session YouTube à l'appli, uniquement sur ce PC.",
+  "description": "Connecte EncoreTube à ton compte YouTube Music : envoie la session YouTube à l'appli, uniquement sur ce PC.",
   "permissions": ["cookies", "alarms"],
   "host_permissions": ["*://*.youtube.com/*", "http://127.0.0.1:47392/*"],
   "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "YTM Lite Connect" },
+  "action": { "default_popup": "popup.html", "default_title": "EncoreTube Connect" },
   "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" }
 }

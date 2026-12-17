@@ -121,7 +121,7 @@ impl Splash {
                 p.text(
                     egui::pos2(rect.center().x, logo_rect.bottom() + 34.0 + 8.0 * (1.0 - k2)),
                     egui::Align2::CENTER_CENTER,
-                    "YTM Lite",
+                    "EncoreTube",
                     ui_kit::bold(34.0),
                     TEXT.gamma_multiply(k2 * out),
                 );

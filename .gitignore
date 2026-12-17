@@ -5,9 +5,9 @@ cookies.txt
 config.json
 state.json
 *.log
-YTM-Lite/
+EncoreTube/
 webview/
-YTM-Lite-pour-un-pote.zip
+EncoreTube-pour-un-pote.zip
 history.json
 crash.txt
 blocked.json

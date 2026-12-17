@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-title YTM Lite - compilation
+title EncoreTube - compilation
 cd /d "%~dp0"
 set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
 set "RUSTUP=%USERPROFILE%\.cargo\bin\rustup.exe"
-set "OUT=%~dp0YTM-Lite"
+set "OUT=%~dp0EncoreTube"
 
 echo === 1/4 Rust ===
 if not exist "%CARGO%" winget install -e --id Rustlang.Rustup --accept-package-agreements --accept-source-agreements
@@ -26,14 +26,19 @@ winget install -e --id Microsoft.VisualStudio.2022.BuildTools --accept-package-a
 
 echo.
 echo === 3/4 Compilation ===
+tasklist /fi "imagename eq encoretube.exe" | find /i "encoretube.exe" >nul && goto :running
 tasklist /fi "imagename eq ytm-lite.exe" | find /i "ytm-lite.exe" >nul && goto :running
 "%CARGO%" build --release
 if errorlevel 1 goto :buildfail
 
 echo.
 echo === 4/4 Dossier de l'appli ===
+rem Ancien nom (YTM Lite) : on reprend son dossier tel quel, avec reglages, connexion et cache
+if not exist "%OUT%" if exist "%~dp0YTM-Lite" ren "%~dp0YTM-Lite" "EncoreTube"
+if exist "%OUT%\ytm-lite.exe" del /q "%OUT%\ytm-lite.exe"
+if exist "%OUT%\ytm-lite.log" ren "%OUT%\ytm-lite.log" "encoretube.log"
 if not exist "%OUT%" mkdir "%OUT%"
-copy /y "target\release\ytm-lite.exe" "%OUT%\ytm-lite.exe" >nul
+copy /y "target\release\encoretube.exe" "%OUT%\encoretube.exe" >nul
 copy /y "README.md" "%OUT%\README.md" >nul
 copy /y "LICENSE" "%OUT%\LICENSE" >nul
 echo.
@@ -42,7 +47,7 @@ echo yt-dlp et Deno sont telecharges par l'appli au besoin.
 goto :fin
 
 :running
-echo [ERREUR] YTM Lite est ouvert : quitte-le (clic droit sur l'icone pres de l'horloge, Quitter) puis relance ce script.
+echo [ERREUR] EncoreTube est ouvert : quitte-le (clic droit sur l'icone pres de l'horloge, Quitter) puis relance ce script.
 goto :fin
 :norust
 echo [ERREUR] Rust introuvable apres installation. Ferme cette fenetre et relance le script.

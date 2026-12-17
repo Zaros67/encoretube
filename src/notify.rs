@@ -3,7 +3,7 @@
 use crate::ytdlp::Track;
 
 #[cfg(windows)]
-const AUMID: &str = "ZarosYTMLite";
+const AUMID: &str = "ZarosEncoreTube";
 
 /// La fenêtre principale est-elle au premier plan ?
 pub fn window_in_front(hwnd: Option<isize>) -> bool {
@@ -32,7 +32,7 @@ fn register() {
             let _ = std::fs::write(&icon, include_bytes!("../assets/icon64.png"));
         }
         let key = format!(r"HKCU\Software\Classes\AppUserModelId\{AUMID}");
-        for (name, val) in [("DisplayName", "YTM Lite".to_string()), ("IconUri", icon.display().to_string())] {
+        for (name, val) in [("DisplayName", "EncoreTube".to_string()), ("IconUri", icon.display().to_string())] {
             let _ = std::process::Command::new("reg")
                 .creation_flags(0x0800_0000)
                 .args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
