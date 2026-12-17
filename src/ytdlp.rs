@@ -145,49 +145,50 @@ impl Ytdlp {
         self.list_with(&url, 30, false)
     }
 
-    /// Titre bloqué (clip indisponible dans le pays, vidéo retirée…) : on cherche la version
-    /// « titre » du même morceau sur YouTube Music, comme le fait l'appli officielle,
-    /// et on l'enregistre sous l'identifiant d'origine (le cache la retrouve ensuite).
-    pub fn download_alternative(&self, id: &str, title: &str, artist: &str) -> Result<PathBuf, String> {
-        let base = |s: &str| s.split(['(', '[']).next().unwrap_or_default().trim().to_lowercase();
-        let words = |s: &str| -> Vec<String> {
-            s.to_lowercase()
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() > 1)
-                .map(String::from)
-                .collect()
-        };
-        let want = base(title);
-        if want.is_empty() {
-            return Err("Video unavailable: titre vide".into());
+    /// Remplacements déjà trouvés pour les titres bloqués (identifiant → autre version)
+    fn blocked_path(&self) -> PathBuf {
+        self.cache.parent().unwrap_or(&self.cache).join("blocked.json")
+    }
+
+    pub fn known_alternative(&self, id: &str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = serde_json::from_str(&std::fs::read_to_string(self.blocked_path()).ok()?).ok()?;
+        map.get(id).cloned()
+    }
+
+    fn remember_alternative(&self, id: &str, alt: &str) {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock();
+        let mut map: std::collections::HashMap<String, String> =
+            std::fs::read_to_string(self.blocked_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        map.insert(id.to_string(), alt.to_string());
+        if let Ok(s) = serde_json::to_string_pretty(&map) {
+            let _ = std::fs::write(self.blocked_path(), s);
         }
-        let want_words = words(title);
-        let first_artist = artist.split([',', '&']).next().unwrap_or_default().trim().to_lowercase();
-        let query = format!("{title} {first_artist}");
-        let found = self.search(&query, "songs")?;
-        // Meilleure version : même titre de base, puis le plus de mots en commun
-        // (« Isak Original Extended », « Radio Edit »…), puis le même artiste
-        let alt = found
-            .into_iter()
-            .filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None })
-            .filter(|t| t.id != id && base(&t.title).contains(&want))
-            .map(|t| {
-                let tw = words(&t.title);
-                let common = want_words.iter().filter(|w| tw.contains(w)).count() as i32;
-                let extra = tw.iter().filter(|w| !want_words.contains(w)).count() as i32;
-                let same_artist = !first_artist.is_empty() && t.artist.to_lowercase().contains(&first_artist);
-                (common * 10 - extra * 3 + if same_artist { 15 } else { 0 }, t)
-            })
-            .max_by_key(|(score, _)| *score)
-            .map(|(_, t)| t)
-            .ok_or_else(|| "Video unavailable: aucune autre version trouvée".to_string())?;
-        crate::config::log(&format!("{id} remplacé par {} « {} » ({})", alt.id, alt.title, alt.artist));
-        let p = self.download(&alt.id)?;
+    }
+
+    /// Télécharge `alt` et l'enregistre sous l'identifiant d'origine `id` (le cache le retrouve ensuite)
+    pub fn download_as(&self, id: &str, alt: &str) -> Result<PathBuf, String> {
+        let p = self.download(alt)?;
         let target = self.cache.join(format!("{id}.m4a"));
         match std::fs::rename(&p, &target) {
-            Ok(()) => Ok(target),
+            Ok(()) => {
+                // L'analyse éventuelle du fichier suit le même chemin
+                let _ = std::fs::rename(p.with_extension("json"), target.with_extension("json"));
+                Ok(target)
+            }
             Err(_) => Ok(p),
         }
+    }
+
+    /// Titre bloqué (clip indisponible dans le pays, vidéo retirée…) : parmi les morceaux
+    /// trouvés, on prend la même version du même artiste, comme le fait l'appli officielle,
+    /// et on retient le choix pour la prochaine fois.
+    pub fn download_alternative(&self, id: &str, title: &str, artist: &str, found: &[Track]) -> Result<PathBuf, String> {
+        let alt = pick_alternative(id, title, artist, found).ok_or_else(|| "Video unavailable: aucune autre version trouvée".to_string())?;
+        crate::config::log(&format!("{id} remplacé par {} « {} » ({})", alt.id, alt.title, alt.artist));
+        let p = self.download_as(id, &alt.id)?;
+        self.remember_alternative(id, &alt.id);
+        Ok(p)
     }
 
     pub fn liked(&self) -> Result<Vec<Item>, String> {
@@ -220,15 +221,7 @@ impl Ytdlp {
             }
             let _ = std::fs::remove_file(&cached);
         }
-        match self.download_with(id, None) {
-            // Certains titres de labels ne sont lisibles que par l'appli YouTube Music :
-            // on réessaie en se présentant comme elle
-            Err(e) if e.contains("unavailable") || e.contains("not available") => {
-                crate::config::log(&format!("{id} : nouvel essai en mode YouTube Music"));
-                self.download_with(id, Some("web_music,mweb"))
-            }
-            r => r,
-        }
+        self.download_with(id, None)
     }
 
     fn download_with(&self, id: &str, client: Option<&str>) -> Result<PathBuf, String> {
@@ -293,4 +286,54 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Meilleure autre version d'un titre : même titre de base, le plus de mots en commun
+/// (« Isak Original Extended », « Radio Edit »…), et surtout le même artiste
+pub fn pick_alternative(id: &str, title: &str, artist: &str, found: &[Track]) -> Option<Track> {
+    let base = |s: &str| s.split(['(', '[']).next().unwrap_or_default().trim().to_lowercase();
+    let words = |s: &str| -> Vec<String> { s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(String::from).collect() };
+    let want = base(title);
+    if want.is_empty() {
+        return None;
+    }
+    let want_words = words(title);
+    let artists: Vec<String> = artist.split([',', '&']).map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect();
+    found
+        .iter()
+        .filter(|t| t.id != id && base(&t.title).contains(&want))
+        .map(|t| {
+            let tw = words(&t.title);
+            let common = want_words.iter().filter(|w| tw.contains(w)).count() as i32;
+            let extra = tw.iter().filter(|w| !want_words.contains(w)).count() as i32;
+            let ta = t.artist.to_lowercase();
+            let same_artist = artists.iter().any(|a| ta.contains(a.as_str()) || a.contains(ta.as_str()) && !ta.is_empty());
+            (common * 10 - extra * 3 + if same_artist { 40 } else { 0 }, t)
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, t)| t.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn t(id: &str, title: &str, artist: &str) -> Track {
+        Track { id: id.into(), title: title.into(), artist: artist.into(), duration: None }
+    }
+
+    /// Les cas vus dans le journal : la bonne version et le bon artiste doivent gagner
+    #[test]
+    fn bonne_version() {
+        let found = [
+            t("a", "I Love My Sex (Radio Edit)", "Benassi Bros."),
+            t("b", "I Love My Sex (Sfaction Remix Radio Edit)", "Benassi Bros."),
+        ];
+        assert_eq!(pick_alternative("x", "I Love My Sex (Sfaction Remix Radio Edit)", "Benassi Bros.", &found).unwrap().id, "b");
+        let found = [t("a", "RUN AWAY", "Autre Artiste"), t("b", "Run Away", "Ian Storm")];
+        assert_eq!(pick_alternative("x", "Run Away", "Ian Storm", &found).unwrap().id, "b");
+        let found = [t("a", "Fever (feat. Mischa)", "Joachim Pastor"), t("b", "Fever (Aerial Version)", "Joachim Pastor")];
+        assert_eq!(pick_alternative("x", "Fever (Aerial Version)", "Joachim Pastor", &found).unwrap().id, "b");
+        let found = [t("a", "Satisfaction", "Benny Benassi"), t("b", "Satisfaction (Isak Original Extended)", "Benny Benassi")];
+        assert_eq!(pick_alternative("x", "Satisfaction (Benny Benassi Presents the Biz, Isak Original Extended)", "Benny Benassi", &found).unwrap().id, "b");
+    }
 }

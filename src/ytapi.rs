@@ -2,7 +2,7 @@
 //! de YouTube Music, signée avec les cookies du compte (SAPISIDHASH), comme le site web.
 //! yt-dlp ne sait que lire : c'est la seule partie qui parle directement à YouTube.
 
-use crate::ytdlp::Item;
+use crate::ytdlp::{Item, Track};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -131,6 +131,7 @@ impl YtApi {
 /// Filtres de la recherche YouTube Music (les mêmes que le site)
 fn search_params(section: &str) -> Option<&'static str> {
     Some(match section {
+        "songs" => "EgWKAQIIAWoKEAoQAxAEEAkQBQ==",
         "albums" => "EgWKAQIYAWoKEAoQAxAEEAkQBQ==",
         "artists" => "EgWKAQIgAWoKEAoQAxAEEAkQBQ==",
         "community playlists" => "EgeKAQQoAEABagoQChADEAQQCRAF",
@@ -146,6 +147,11 @@ impl YtApi {
         let mut out = Vec::new();
         collect_items(&r, &mut out);
         Ok(out)
+    }
+
+    /// Recherche de titres avec leur artiste (yt-dlp ne le donne pas dans ses résultats)
+    pub fn search_songs(&self, query: &str) -> Result<Vec<Track>, String> {
+        Ok(self.search(query, "songs")?.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None }).collect())
     }
 
     /// Transforme un album / artiste en liste lisible par yt-dlp (adresse de playlist)
@@ -194,6 +200,16 @@ fn collect_items(v: &Value, out: &mut Vec<Item>) {
                     .and_then(|a| a.last())
                     .and_then(|t| t["url"].as_str())
                     .map(|s| s.to_string());
+                // Titre (morceau) : identifiant vidéo, artiste et durée dans la 2e colonne
+                let video = it["playlistItemData"]["videoId"]
+                    .as_str()
+                    .or_else(|| cols[0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str());
+                if let (Some(vid), true) = (video, id.is_empty()) {
+                    if !title.is_empty() {
+                        out.push(Item::Track(song_from(vid, &title, &subtitle)));
+                    }
+                    return;
+                }
                 let url = if page.contains("ALBUM") {
                     format!("ytm:album:{id}")
                 } else if page.contains("ARTIST") || id.starts_with("UC") {
@@ -287,4 +303,31 @@ pub fn playlist_id(url: &str) -> Option<String> {
     let q = url.split_once("list=")?.1;
     let id = q.split(['&', '#']).next()?;
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// « Artiste • Album • 3:45 » (parfois précédé de « Titre • ») → morceau
+fn song_from(id: &str, title: &str, subtitle: &str) -> Track {
+    let parts: Vec<&str> = subtitle.split(" • ").map(str::trim).collect();
+    let kinds = ["Titre", "Song", "Vidéo", "Video", "Morceau"];
+    let artist = parts.iter().find(|p| !kinds.contains(p)).map(|s| s.to_string()).unwrap_or_default();
+    let duration = parts.last().and_then(|d| {
+        let mut secs = 0f64;
+        for x in d.split(':') {
+            secs = secs * 60.0 + x.parse::<f64>().ok()?;
+        }
+        d.contains(':').then_some(secs)
+    });
+    Track { id: id.to_string(), title: title.to_string(), artist, duration }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sous_titre_de_morceau() {
+        let t = super::song_from("x", "Satisfaction", "Benny Benassi • Hypnotica • 4:47");
+        assert_eq!(t.artist, "Benny Benassi");
+        assert_eq!(t.duration, Some(287.0));
+        let t = super::song_from("x", "Run Away", "Titre • Ian Storm • Run Away • 3:12");
+        assert_eq!(t.artist, "Ian Storm");
+    }
 }

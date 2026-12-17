@@ -392,6 +392,7 @@ impl App {
         }
 
         let ctx = cc.egui_ctx.clone();
+        let api = Arc::new(ytapi::YtApi::new(config::base_dir().join("cookies.txt")));
         let (tx, shared) = player::spawn(
             yt.clone(),
             player::Settings {
@@ -408,6 +409,7 @@ impl App {
                 stream: cfg.stream_play,
                 preload_ahead: cfg.preload_ahead,
                 automix: cfg.automix(),
+                api: api.clone(),
                 hwnd,
             },
             move || {
@@ -448,7 +450,7 @@ impl App {
             bg_prev: None,
             bg_since: Instant::now(),
             demo: None,
-            api: Arc::new(ytapi::YtApi::new(config::base_dir().join("cookies.txt"))),
+            api: api.clone(),
             liked: HashSet::new(),
             hide_on_start: minimized,
             taskbar: None,
@@ -976,7 +978,7 @@ impl App {
             .filter(|(i, _)| [0, 1, 2, 3, 6].contains(i))
             .map(|(i, b)| (format!("demo{i:07}"), *b))
             .collect();
-        self.demo = Some(Shared { queue: Arc::new(tracks), index: Some(0), pos: 128.0, dur: 366.0, preload: vec![2, 1, 0], bpm: Arc::new(bpm), ..Default::default() });
+        self.demo = Some(Shared { queue: Arc::new(tracks), index: Some(0), pos: 128.0, dur: 366.0, preload: vec![2, 1, 0], bpm: Arc::new(bpm), sleep: std::env::var("YTM_SLEEP").ok().map(|_| 1380.0), ..Default::default() });
         // Le mini-lecteur lit l'état partagé : on lui donne aussi la démo
         if let Some(d) = &self.demo {
             *self.shared.lock().unwrap() = d.clone();

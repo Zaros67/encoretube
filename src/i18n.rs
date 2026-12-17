@@ -59,6 +59,15 @@ fn en(fr: &str) -> Option<&'static str> {
     Some(match fr {
         // Navigation
         "Accueil" => "Home",
+        "Lancer une radio" => "Start radio",
+        "Minuteur de mise en veille" => "Sleep timer",
+        "Arrêter la musique…" => "Stop the music…",
+        "Dans 15 min" => "In 15 min",
+        "Dans 30 min" => "In 30 min",
+        "Dans 1 h" => "In 1 h",
+        "À la fin du titre" => "At the end of the song",
+        "Désactiver le minuteur" => "Turn off timer",
+        "fin du titre" => "end of song",
         "Automix" => "Automix",
         "Cale le tempo et les temps du titre suivant sur le titre en cours, comme un DJ (tempos à moins de 6 % d'écart)." => "Matches the next song's tempo and beats to the current one, like a DJ (tempos within 6%).",
         "Style de transition" => "Transition style",

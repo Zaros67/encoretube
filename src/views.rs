@@ -789,6 +789,10 @@ impl App {
                                 let _ = tx.send(Cmd::Enqueue(t.clone()));
                                 ui.close();
                             }
+                            if ui.button(tr("Lancer une radio")).clicked() {
+                                let _ = tx.send(Cmd::Radio(t.clone()));
+                                ui.close();
+                            }
                             ui.menu_button(tr("Ajouter à une playlist"), |ui| {
                                 for p in playlists {
                                     if ui.button(&p.name).clicked() {
@@ -1264,6 +1268,28 @@ impl App {
                         let mp = k::icon_button(ui, Icon::Mini, 28.0, if self.mini { TEXT } else { TEXT_WEAK });
                         if mp.on_hover_text(tr("Mini-lecteur (M)")).clicked() {
                             self.mini = !self.mini;
+                        }
+                        // Minuteur de mise en veille (temps restant affiché à côté quand il est actif)
+                        let moon = k::icon_button(ui, Icon::Moon, 28.0, if st.sleep.is_some() { k::accent() } else { TEXT_WEAK });
+                        let moon = moon.on_hover_text(tr("Minuteur de mise en veille"));
+                        egui::Popup::menu(&moon).show(|ui| {
+                            ui.set_min_width(180.0);
+                            ui.label(RichText::new(tr("Arrêter la musique…")).size(11.5).color(TEXT_FAINT));
+                            for (label, m) in [(tr("Dans 15 min"), Some(15)), (tr("Dans 30 min"), Some(30)), (tr("Dans 1 h"), Some(60)), (tr("À la fin du titre"), Some(0))] {
+                                if ui.button(label).clicked() {
+                                    let _ = self.tx.send(Cmd::Sleep(m));
+                                }
+                            }
+                            if st.sleep.is_some() {
+                                ui.separator();
+                                if ui.button(tr("Désactiver le minuteur")).clicked() {
+                                    let _ = self.tx.send(Cmd::Sleep(None));
+                                }
+                            }
+                        });
+                        if let Some(left) = st.sleep {
+                            let txt = if left < 0.0 { tr("fin du titre").to_string() } else { format!("{} min", (left / 60.0).ceil() as u32) };
+                            ui.label(RichText::new(txt).size(10.5).color(k::accent()));
                         }
                         ui.add_space(6.0);
                         let sel = match self.cfg.end_mode {

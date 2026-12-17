@@ -198,6 +198,7 @@ pub enum Icon {
     RepeatOne,
     Lyrics,
     Mini,
+    Moon,
 }
 
 // ---------------------------------------------------------------- Polices
@@ -655,6 +656,30 @@ pub fn paint_icon_at(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.line_segment([at(0.95, 0.8), at(0.15, 0.8)], s);
             p.line_segment([at(0.3, 0.96), at(0.1, 0.8)], s);
             p.text(at(0.5, 0.52), egui::Align2::CENTER_CENTER, "1", bold(r.height() * 0.55), c);
+        }
+        Icon::Moon => {
+            // Croissant : un disque, creusé par un second décalé
+            let c0 = at(0.46, 0.52);
+            let rr = r.width() * 0.4;
+            let mut pts = vec![];
+            for k in 0..=24 {
+                let a = std::f32::consts::PI * (0.2 + 1.6 * k as f32 / 24.0);
+                pts.push(c0 + egui::vec2(a.cos(), a.sin()) * rr);
+            }
+            let c1 = c0 + egui::vec2(rr * 0.55, -rr * 0.35);
+            let r1 = rr * 0.78;
+            let start = (pts[24] - c1).angle();
+            let end = (pts[0] - c1).angle();
+            let mut span = end - start;
+            if span > 0.0 {
+                span -= std::f32::consts::TAU;
+            }
+            for k in 1..24 {
+                let a = start + span * k as f32 / 24.0;
+                pts.push(c1 + egui::vec2(a.cos(), a.sin()) * r1);
+            }
+            pts.push(pts[0]);
+            p.add(egui::Shape::line(pts, s));
         }
         Icon::Mini => {
             // Fenêtre avec une petite fenêtre en bas à droite

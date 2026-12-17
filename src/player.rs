@@ -53,6 +53,10 @@ pub enum Cmd {
     SetAutomix(Automix),
     /// La file vient du bouton Aléatoire (l'aléatoire intelligent peut la réordonner)
     SetShuffled(bool),
+    /// Radio à partir de ce titre : il est joué, puis YouTube enchaîne des titres du même style
+    Radio(Track),
+    /// Minuteur de mise en veille : minutes (0 = fin du titre en cours), None = désactivé
+    Sleep(Option<u32>),
     /// Vide le cache audio (sauf le titre en cours et ceux préchargés)
     ClearCache,
     /// Nouvel ID Discord (vide = désactivé), appliqué tout de suite
@@ -74,6 +78,8 @@ pub struct Shared {
     pub preload: Vec<u8>,
     /// Tempo des titres déjà analysés (identifiant → BPM)
     pub bpm: Arc<HashMap<String, f32>>,
+    /// Minuteur : secondes restantes, ou Some(-1) pour « fin du titre »
+    pub sleep: Option<f64>,
 }
 
 pub struct Settings {
@@ -91,6 +97,8 @@ pub struct Settings {
     pub stream: bool,
     pub preload_ahead: bool,
     pub automix: Automix,
+    /// API YouTube Music (recherche d'une autre version des titres bloqués)
+    pub api: Arc<crate::ytapi::YtApi>,
     pub hwnd: Option<isize>,
 }
 
@@ -153,6 +161,9 @@ pub struct Automix {
     pub smart_shuffle: bool,
 }
 
+/// Durée du fondu de sortie du minuteur de mise en veille (s)
+const SLEEP_FADE: f32 = 10.0;
+
 /// Écart de tempo maximal pour caler les temps (la vitesse du titre entrant est ajustée)
 const MAX_TEMPO_GAP: f32 = 0.06;
 
@@ -195,6 +206,10 @@ struct Engine {
     smart_done: Option<usize>,
     bpm: HashMap<String, f32>,
     bpm_dirty: bool,
+    /// Minuteur de mise en veille : échéance (None = à la fin du titre en cours)
+    sleep: Option<Option<Instant>>,
+    /// Fondu de sortie du minuteur en cours (début)
+    sleep_fade: Option<Instant>,
     fading_out: Vec<Fade>,
     ready: HashMap<String, (PathBuf, Analysis)>,
     pending: HashSet<String>,
@@ -212,6 +227,7 @@ struct Engine {
     cache_mb: u32,
     notify: bool,
     hwnd: Option<isize>,
+    api: Arc<crate::ytapi::YtApi>,
     stream: bool,
     preload_ahead: bool,
     /// Téléchargements en cours : drapeau « terminé » partagé avec la lecture en flux
@@ -264,6 +280,8 @@ impl Engine {
             smart_done: None,
             bpm: cached,
             bpm_dirty: true,
+            sleep: None,
+            sleep_fade: None,
             fading_out: Vec::new(),
             ready: HashMap::new(),
             pending: HashSet::new(),
@@ -280,6 +298,7 @@ impl Engine {
             cache_mb: s.cache_mb,
             notify: s.notify,
             hwnd: s.hwnd,
+            api: s.api.clone(),
             stream: s.stream,
             preload_ahead: s.preload_ahead,
             dl_done: HashMap::new(),
@@ -379,7 +398,24 @@ impl Engine {
 
     /// Volume réellement appliqué : courbe progressive si « ratio volume » est actif
     fn gain(&self) -> f32 {
-        if self.ratio_volume { self.volume * self.volume } else { self.volume }
+        let g = if self.ratio_volume { self.volume * self.volume } else { self.volume };
+        g * self.sleep_factor()
+    }
+
+    /// Minuteur : le son baisse doucement pendant SLEEP_FADE secondes avant la pause
+    fn sleep_factor(&self) -> f32 {
+        match self.sleep_fade {
+            Some(t) => (1.0 - t.elapsed().as_secs_f32() / SLEEP_FADE).clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
+    fn apply_volume(&self) {
+        if self.fade_in.is_none() {
+            if let Some(d) = &self.current {
+                d.player.set_volume(self.gain() * d.gain);
+            }
+        }
     }
 
     /// Sauvegarde file + position pour reprendre au prochain lancement
@@ -493,6 +529,29 @@ impl Engine {
             Cmd::SetPreload(b) => self.preload_ahead = b,
             Cmd::SetAutomix(a) => self.automix = a,
             Cmd::SetShuffled(b) => self.shuffled = b,
+            Cmd::Radio(t) => {
+                let seed = t.id.clone();
+                self.queue = vec![t];
+                self.queue_dirty = true;
+                self.shuffled = false;
+                self.smart_done = None;
+                self.request(0, MANUAL_FADE);
+                // Les titres de la radio arrivent pendant que le premier démarre
+                if !self.radio_loading && self.yt.cooldown_left().is_none() {
+                    self.radio_loading = true;
+                    let (yt, tx) = (self.yt.clone(), self.ev_tx.clone());
+                    std::thread::spawn(move || {
+                        let r = yt.radio(&seed);
+                        let _ = tx.send(Event::Radio(seed, r));
+                    });
+                }
+            }
+            Cmd::Sleep(m) => {
+                self.sleep = m.map(|m| (m > 0).then(|| Instant::now() + Duration::from_secs(m as u64 * 60)));
+                if self.sleep_fade.take().is_some() {
+                    self.apply_volume();
+                }
+            }
             Cmd::SetCacheSize(mb) => {
                 self.cache_mb = mb;
                 self.trim_disk_cache();
@@ -586,19 +645,31 @@ impl Engine {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.dl_done.insert(id.to_string(), done.clone());
         let meta = self.queue.iter().find(|t| t.id == id).map(|t| (t.title.clone(), t.artist.clone()));
-        let (yt, tx, id) = (self.yt.clone(), self.ev_tx.clone(), id.to_string());
+        let (yt, tx, id, api) = (self.yt.clone(), self.ev_tx.clone(), id.to_string(), self.api.clone());
         std::thread::spawn(move || {
-            let mut r = yt.download(&id);
-            done.store(true, std::sync::atomic::Ordering::Relaxed);
-            // Version bloquée : on tente la version « titre » du même morceau
+            // Titre déjà connu comme bloqué : directement sa version de remplacement
+            let mut r = match yt.known_alternative(&id) {
+                Some(alt) => yt.download_as(&id, &alt),
+                None => yt.download(&id),
+            };
+            // Version bloquée : on cherche la même version du même artiste sur YouTube Music
             if let (Err(e), Some((title, artist))) = (&r, &meta) {
                 if e.contains("unavailable") || e.contains("not available") {
                     crate::config::log(&format!("{id} indisponible, recherche d'une autre version de « {title} »"));
-                    if let Ok(p) = yt.download_alternative(&id, title, artist) {
+                    let first = artist.split([',', '&']).next().unwrap_or_default().trim();
+                    let query = format!("{title} {first}");
+                    // API YouTube Music (avec les artistes), sinon la recherche de yt-dlp
+                    let found = api.search_songs(&query).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+                        yt.search(&query, "songs")
+                            .map(|v| v.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None }).collect())
+                            .unwrap_or_default()
+                    });
+                    if let Ok(p) = yt.download_alternative(&id, title, artist, &found) {
                         r = Ok(p);
                     }
                 }
             }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
             // Analyse (silences, volume) dans la foulée, hors du fil de lecture
             let r = r.map(|p| {
                 // Titre déjà en cache : l'analyse est relue au lieu d'être refaite
@@ -808,6 +879,28 @@ impl Engine {
                     self.ensure_download(&id);
                 }
                 break;
+            }
+        }
+
+        // 4 ter. Minuteur de mise en veille : fondu de sortie puis pause
+        if let Some(when) = self.sleep {
+            let due = match when {
+                Some(t) => Instant::now() >= t,
+                None => remaining <= SLEEP_FADE as f64,
+            };
+            if due && self.sleep_fade.is_none() {
+                self.sleep_fade = Some(Instant::now());
+            }
+            if let Some(t) = self.sleep_fade {
+                self.apply_volume();
+                if t.elapsed().as_secs_f32() >= SLEEP_FADE {
+                    self.sleep = None;
+                    self.sleep_fade = None;
+                    self.pause();
+                    self.apply_volume();
+                }
+                // Pas de fondu enchaîné vers le titre suivant pendant l'endormissement
+                return;
             }
         }
 
@@ -1040,6 +1133,10 @@ impl Engine {
         if std::mem::take(&mut self.queue_dirty) {
             s.queue = Arc::new(self.queue.clone());
         }
+        s.sleep = self.sleep.map(|w| match w {
+            Some(t) => t.saturating_duration_since(Instant::now()).as_secs_f64(),
+            None => -1.0,
+        });
         if std::mem::take(&mut self.bpm_dirty) {
             s.bpm = Arc::new(self.bpm.clone());
         }

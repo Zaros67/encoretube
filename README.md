@@ -46,7 +46,8 @@ Presque tous les clients YouTube Music pour PC embarquent un navigateur complet 
 - **Lecture immédiate** : un titre démarre pendant son téléchargement, et les **3 suivants sont préchargés** pour des skips instantanés
 - **Cache audio** optionnel (200 Mo à 1 Go) : tes titres préférés se relancent sans téléchargement
 - Fin de file au choix : **radio**, **boucle**, **arrêt** ou **répéter le titre**
-- Titres bloqués dans ton pays remplacés automatiquement par une autre version du même morceau
+- **Radio** à partir de n'importe quel titre, **minuteur de mise en veille** (15 min, 30 min, 1 h ou fin du titre, avec un fondu de sortie)
+- Titres bloqués dans ton pays remplacés automatiquement par la même version du même artiste, et ce choix est retenu
 
 **Bibliothèque**
 - Connexion Google intégrée : **titres likés**, **playlists**, audio **AAC 256 kbit/s** avec Premium
@@ -129,7 +130,7 @@ Sans compte, la recherche et l'écoute fonctionnent. Pour ta bibliothèque, tes 
 | `M` | Mini-lecteur |
 | `Ctrl` + `K` | Palette de commandes : rechercher, ouvrir, lancer une action |
 
-Clic droit sur un titre : *Lire ensuite*, *Ajouter à la file*, *Ajouter à une playlist*, *Voir l'artiste*. Les titres de la file se déplacent au glisser-déposer.
+Clic droit sur un titre : *Lire ensuite*, *Ajouter à la file*, *Lancer une radio*, *Ajouter à une playlist*, *Voir l'artiste*. Les titres de la file se déplacent au glisser-déposer.
 
 ## Ménager YouTube
 
@@ -143,6 +144,7 @@ L'appli sollicite YouTube au rythme d'une écoute normale : un téléchargement 
 | `config.json` | Réglages |
 | `cookies.txt`, `webview\` | Ta session YouTube Music |
 | `state.json`, `history.json` | File, position, historique |
+| `blocked.json` | Versions de remplacement des titres bloqués |
 | `cache\` | Audio (temporaire, ou cache persistant si activé) |
 | `tools\` | yt-dlp et Deno |
 | `extension-chrome\` | Extension « YTM Lite Connect » |
@@ -198,6 +200,7 @@ YTM Lite est un projet personnel **non officiel**, sans lien avec YouTube ni Goo
 - **Instant playback** while downloading, **3 songs preloaded** for instant skips, optional **audio cache**
 - Built-in Google sign-in: **liked songs, playlists, Premium 256 kbps AAC**, likes, add to / create playlists
 - Tabbed search, **artist pages**, **lyrics**, history, list filter, drag-and-drop queue
+- **Radio** from any song, **sleep timer**
 - **Media keys** and Windows media overlay, **mini player**, tray, taskbar progress, start with Windows, resume
 - **Discord Rich Presence** out of the box, auto-updates, opt-in anonymous crash reports
 - Interface in **English and French** (follows Windows, or pick it in Settings)
