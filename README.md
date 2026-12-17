@@ -88,9 +88,11 @@ Presque tous les clients YouTube Music pour PC embarquent un navigateur complet 
 
 ## Installation
 
-1. Télécharge `EncoreTube-windows-x64.zip` dans les [Releases](../../releases).
-2. Dézippe le dossier où tu veux : l'appli est portable, tout reste dans son dossier.
-3. Lance `encoretube.exe`.
+**Avec l'installateur (recommandé)** : télécharge `EncoreTube-Setup-x64.exe` dans les [Releases](../../releases) et lance-le. Pas besoin de droits administrateur : EncoreTube s'installe dans ton profil (`%LOCALAPPDATA%\Programs\EncoreTube`), avec un raccourci dans le menu Démarrer (et sur le bureau si tu le coches). Il se désinstalle depuis *Paramètres → Applications*, qui te demande s'il faut aussi effacer tes réglages et ta connexion.
+
+**Version portable** : télécharge `EncoreTube-windows-x64.zip`, dézippe le dossier où tu veux (pas dans *Program Files*) et lance `encoretube.exe`. Tout reste dans son dossier.
+
+Si Windows affiche « Windows a protégé votre ordinateur » : *Informations complémentaires* → *Exécuter quand même* (l'appli n'est pas signée par un éditeur payant).
 
 Au premier lancement, l'appli télécharge seule ce dont elle a besoin dans son sous-dossier `tools\` : [yt-dlp](https://github.com/yt-dlp/yt-dlp) et [Deno](https://deno.com) (le moteur JavaScript dont yt-dlp a besoin). yt-dlp est ensuite mis à jour automatiquement chaque jour, et l'appli elle-même vérifie chaque jour s'il existe une nouvelle version.
 
@@ -175,7 +177,7 @@ cargo build --release
 
 L'exécutable est dans `target\release\encoretube.exe`. Pour tester l'interface sans réseau : `YTM_DEMO=1`.
 
-Publier une version : pousser un tag `vX.Y.Z`. GitHub Actions compile l'exe et attache `EncoreTube-windows-x64.zip` à la release, et les applis installées le proposent en mise à jour.
+Publier une version : pousser un tag `vX.Y.Z`. GitHub Actions compile l'exe et attache `EncoreTube-windows-x64.zip` et l'installateur `EncoreTube-Setup-x64.exe` (Inno Setup, `installer/encoretube.iss`) à la release, et les applis installées le proposent en mise à jour.
 
 **Briques utilisées** : [egui](https://github.com/emilk/egui) (interface), [rodio](https://github.com/RustAudio/rodio) / [Symphonia](https://github.com/pdeljanov/Symphonia) (audio), [souvlaki](https://github.com/Sinono3/souvlaki) (contrôles média), [tray-icon](https://github.com/tauri-apps/tray-icon), [wry](https://github.com/tauri-apps/wry) (connexion Google), [discord-rich-presence](https://github.com/vionya/discord-rich-presence), [yt-dlp](https://github.com/yt-dlp/yt-dlp). Police [Inter](https://rsms.me/inter/) (SIL Open Font License).
 
@@ -205,7 +207,7 @@ EncoreTube est un projet personnel **non officiel**, sans lien avec YouTube ni G
 - **Discord Rich Presence** out of the box, auto-updates, opt-in anonymous crash reports
 - Interface in **English and French** (follows Windows, or pick it in Settings)
 
-**Install**: download `EncoreTube-windows-x64.zip` from [Releases](../../releases), unzip, run `encoretube.exe`. It fetches yt-dlp and Deno by itself, and opens the Google sign-in window on first launch.
+**Install**: download `EncoreTube-Setup-x64.exe` from [Releases](../../releases) and run it (no admin rights needed), or use the portable `EncoreTube-windows-x64.zip`: unzip, run `encoretube.exe`. It fetches yt-dlp and Deno by itself, and opens the Google sign-in window on first launch.
 
 **Shortcuts**: `Space` play/pause · `←`/`→` seek 5 s · `Ctrl`+`←`/`→` previous/next · `Ctrl`+`↑`/`↓` volume · `L` like · `M` mini player · `Ctrl`+`K` command palette.
 
