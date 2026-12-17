@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; width: 280px; font-family: "Segoe UI", system-ui, sans-serif; background: #141020; color: #f2f2f7; }
+  .wrap { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .head { display: flex; align-items: center; gap: 10px; }
+  .head img { width: 32px; height: 32px; border-radius: 8px; }
+  h1 { font-size: 15px; margin: 0; }
+  #status { font-size: 13px; line-height: 1.4; color: #c8c8d4; }
+  .ok { color: #7fe0a0 !important; }
+  .warn { color: #ffbe78 !important; }
+  button { border: 0; border-radius: 17px; padding: 8px 14px; font: 600 13px "Segoe UI", system-ui, sans-serif; background: #ff7ab0; color: #160b20; cursor: pointer; }
+  button:hover { background: #ff9cc4; }
+  a { color: #c8a8ff; }
+  small { color: #8e8ea0; font-size: 11px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head"><img src="icon48.png" alt=""><h1>YTM Lite Connect</h1></div>
+  <div id="status">Vérification…</div>
+  <button id="send">Envoyer à YTM Lite</button>
+  <small>Ta session YouTube est envoyée uniquement à YTM Lite, sur ce PC. Rien ne part sur Internet.</small>
+</div>
+<script src="popup.js"></script>
+</body>
+</html>

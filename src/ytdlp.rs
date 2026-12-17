@@ -1,0 +1,296 @@
+//! Tout ce qui parle à YouTube passe par yt-dlp.
+//! Quand YouTube change quelque chose : `yt-dlp -U` et c'est reparti.
+
+use crate::i18n::tr;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Préfixe des erreurs « YouTube demande une pause » : le lecteur réessaie au lieu de sauter le titre
+pub const PAUSE: &str = "[pause] ";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration: Option<f64>,
+}
+
+impl Track {
+    pub fn url(&self) -> String {
+        format!("https://music.youtube.com/watch?v={}", self.id)
+    }
+    pub fn thumbnail(&self) -> String {
+        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Track(Track),
+    /// Playlist, album ou artiste. `url` : adresse de playlist, ou `ytm:album:<id>` / `ytm:artist:<id>`
+    Playlist { title: String, url: String, subtitle: String, thumb: Option<String> },
+}
+
+pub struct Ytdlp {
+    exe: Mutex<Option<PathBuf>>,
+    deno: Mutex<Option<PathBuf>>,
+    cookies: PathBuf,
+    cache: PathBuf,
+    /// Frein anti-blocage : pas de requête avant cet instant
+    cooldown: Mutex<(Option<Instant>, u64)>,
+}
+
+impl Ytdlp {
+    /// Les outils sont fournis plus tard par `set_tools` (recherche / téléchargement au démarrage)
+    pub fn new(base: &Path, keep_cache: bool) -> Self {
+        let cache = base.join("cache");
+        // Sans cache persistant, on repart d'un dossier propre à chaque lancement
+        if !keep_cache {
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+        let _ = std::fs::create_dir_all(&cache);
+        Self { exe: Mutex::new(None), deno: Mutex::new(None), cookies: base.join("cookies.txt"), cache, cooldown: Mutex::new((None, 0)) }
+    }
+
+    pub fn set_tools(&self, t: &crate::tools::Tools) {
+        *self.exe.lock().unwrap() = Some(t.ytdlp.clone());
+        *self.deno.lock().unwrap() = t.deno.clone();
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.exe.lock().unwrap().is_some()
+    }
+
+    pub fn has_cookies(&self) -> bool {
+        self.cookies.exists()
+    }
+
+    /// Temps restant avant de pouvoir solliciter YouTube de nouveau
+    pub fn cooldown_left(&self) -> Option<Duration> {
+        let c = self.cooldown.lock().unwrap();
+        c.0.and_then(|t| t.checked_duration_since(Instant::now()))
+    }
+
+    fn pause_message(&self) -> Option<String> {
+        self.cooldown_left().map(|d| format!("{PAUSE}{}", crate::i18n::trf("YouTube demande une pause : nouvel essai dans {} min.", &[&(d.as_secs() / 60 + 1).to_string()])))
+    }
+
+    /// `auth` : envoyer cookies.txt (seulement quand c'est utile : bibliothèque, audio Premium)
+    fn cmd(&self) -> Result<Command, String> {
+        self.cmd_with(true)
+    }
+
+    fn cmd_with(&self, auth: bool) -> Result<Command, String> {
+        if let Some(m) = self.pause_message() {
+            return Err(m);
+        }
+        let exe = self.exe.lock().unwrap().clone().ok_or(tr("Préparation de yt-dlp en cours, réessaie dans un instant."))?;
+        let mut c = Command::new(exe);
+        crate::tools::hide_console(&mut c);
+        c.args(["--ignore-config", "--no-warnings"]);
+        if let Some(d) = self.deno.lock().unwrap().as_ref() {
+            c.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
+        }
+        if auth && self.cookies.exists() {
+            c.arg("--cookies").arg(&self.cookies);
+        }
+        Ok(c)
+    }
+
+    fn run(&self, mut c: Command) -> Result<String, String> {
+        let out = c.output().map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erreur inconnue");
+            crate::config::log(&format!("yt-dlp : {}", last.trim()));
+            // Trop de requêtes / « confirm you're not a bot » : on lève le pied, de plus en plus longtemps
+            let low = err.to_lowercase();
+            if low.contains("429") || low.contains("too many requests") || low.contains("rate-limit") || low.contains("rate limit") || low.contains("not a bot") {
+                let mut c = self.cooldown.lock().unwrap();
+                c.1 = (c.1 * 2).clamp(120, 1800);
+                c.0 = Some(Instant::now() + Duration::from_secs(c.1));
+                crate::config::log(&format!("Frein anti-blocage : pause de {} s", c.1));
+                drop(c);
+                return Err(self.pause_message().unwrap_or_default());
+            }
+            return Err(last.trim().to_string());
+        }
+        self.cooldown.lock().unwrap().1 = 0;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Liste le contenu d'une playlist / recherche / radio sans rien télécharger.
+    pub fn list(&self, url: &str, limit: usize) -> Result<Vec<Item>, String> {
+        self.list_with(url, limit, true)
+    }
+
+    fn list_with(&self, url: &str, limit: usize, auth: bool) -> Result<Vec<Item>, String> {
+        let mut c = self.cmd_with(auth)?;
+        c.args(["--flat-playlist", "-J", "--playlist-end", &limit.to_string()]);
+        c.arg(url);
+        let out = self.run(c)?;
+        let v: Value = serde_json::from_str(&out).map_err(|e| format!("Réponse yt-dlp illisible : {e}"))?;
+        let entries = v["entries"].as_array().cloned().unwrap_or_default();
+        Ok(entries.iter().filter_map(parse_entry).collect())
+    }
+
+    /// Recherche YouTube Music dans une section : songs, videos, albums, artists, community playlists
+    pub fn search(&self, query: &str, section: &str) -> Result<Vec<Item>, String> {
+        let url = format!("https://music.youtube.com/search?q={}#{}", url_encode(query), url_encode(section));
+        // Données publiques : pas besoin du compte
+        self.list_with(&url, 30, false)
+    }
+
+    /// Titre bloqué (clip indisponible dans le pays, vidéo retirée…) : on cherche la version
+    /// « titre » du même morceau sur YouTube Music, comme le fait l'appli officielle,
+    /// et on l'enregistre sous l'identifiant d'origine (le cache la retrouve ensuite).
+    pub fn download_alternative(&self, id: &str, title: &str, artist: &str) -> Result<PathBuf, String> {
+        let base = |s: &str| s.split(['(', '[']).next().unwrap_or_default().trim().to_lowercase();
+        let words = |s: &str| -> Vec<String> {
+            s.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() > 1)
+                .map(String::from)
+                .collect()
+        };
+        let want = base(title);
+        if want.is_empty() {
+            return Err("Video unavailable: titre vide".into());
+        }
+        let want_words = words(title);
+        let first_artist = artist.split([',', '&']).next().unwrap_or_default().trim().to_lowercase();
+        let query = format!("{title} {first_artist}");
+        let found = self.search(&query, "songs")?;
+        // Meilleure version : même titre de base, puis le plus de mots en commun
+        // (« Isak Original Extended », « Radio Edit »…), puis le même artiste
+        let alt = found
+            .into_iter()
+            .filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None })
+            .filter(|t| t.id != id && base(&t.title).contains(&want))
+            .map(|t| {
+                let tw = words(&t.title);
+                let common = want_words.iter().filter(|w| tw.contains(w)).count() as i32;
+                let extra = tw.iter().filter(|w| !want_words.contains(w)).count() as i32;
+                let same_artist = !first_artist.is_empty() && t.artist.to_lowercase().contains(&first_artist);
+                (common * 10 - extra * 3 + if same_artist { 15 } else { 0 }, t)
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, t)| t)
+            .ok_or_else(|| "Video unavailable: aucune autre version trouvée".to_string())?;
+        crate::config::log(&format!("{id} remplacé par {} « {} » ({})", alt.id, alt.title, alt.artist));
+        let p = self.download(&alt.id)?;
+        let target = self.cache.join(format!("{id}.m4a"));
+        match std::fs::rename(&p, &target) {
+            Ok(()) => Ok(target),
+            Err(_) => Ok(p),
+        }
+    }
+
+    pub fn liked(&self) -> Result<Vec<Item>, String> {
+        self.list("https://music.youtube.com/playlist?list=LM", 500)
+    }
+
+    /// Radio « mix » à partir d'un titre (comme la lecture auto de YT Music)
+    pub fn radio(&self, video_id: &str) -> Result<Vec<Item>, String> {
+        let url = format!("https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}");
+        self.list_with(&url, 40, false)
+    }
+
+    /// Tente de récupérer les playlists du compte (dépend du support yt-dlp)
+    pub fn my_playlists(&self) -> Result<Vec<Item>, String> {
+        let items = self.list("https://www.youtube.com/feed/playlists", 200)?;
+        Ok(items.into_iter().filter(|i| matches!(i, Item::Playlist { .. })).collect())
+    }
+
+    /// Télécharge l'audio (m4a/AAC, décodable sans ffmpeg) dans le cache. Bloquant.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache
+    }
+
+    pub fn download(&self, id: &str) -> Result<PathBuf, String> {
+        let cached = self.cache.join(format!("{id}.m4a"));
+        // Un fichier sans son analyse (.json) est un téléchargement interrompu : on le refait
+        if cached.exists() {
+            if cached.with_extension("json").exists() {
+                return Ok(cached);
+            }
+            let _ = std::fs::remove_file(&cached);
+        }
+        match self.download_with(id, None) {
+            // Certains titres de labels ne sont lisibles que par l'appli YouTube Music :
+            // on réessaie en se présentant comme elle
+            Err(e) if e.contains("unavailable") || e.contains("not available") => {
+                crate::config::log(&format!("{id} : nouvel essai en mode YouTube Music"));
+                self.download_with(id, Some("web_music,mweb"))
+            }
+            r => r,
+        }
+    }
+
+    fn download_with(&self, id: &str, client: Option<&str>) -> Result<PathBuf, String> {
+        let cached = self.cache.join(format!("{id}.m4a"));
+        let mut c = self.cmd()?;
+        if let Some(cl) = client {
+            c.args(["--extractor-args", &format!("youtube:player_client={cl}")]);
+        }
+        // 141 = AAC 256k (Premium), 140 = AAC 128k
+        c.args(["-f", "141/140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"]);
+        c.args(["--no-playlist", "--no-progress", "--no-part"]);
+        c.args(["--print", "after_move:filepath", "-o"]);
+        c.arg(self.cache.join("%(id)s.%(ext)s"));
+        c.arg(format!("https://music.youtube.com/watch?v={id}"));
+        let out = self.run(c)?;
+        let path = out.lines().rev().find(|l| !l.trim().is_empty()).map(|l| PathBuf::from(l.trim()));
+        match path {
+            Some(p) if p.exists() => Ok(p),
+            _ if cached.exists() => Ok(cached),
+            _ => Err("Fichier audio introuvable après téléchargement".into()),
+        }
+    }
+}
+
+fn parse_entry(e: &Value) -> Option<Item> {
+    let url = e["url"].as_str().unwrap_or_default();
+    let title = e["title"].as_str().unwrap_or("Sans titre").to_string();
+    let ie = e["ie_key"].as_str().unwrap_or_default();
+    let id = e["id"].as_str().unwrap_or_default();
+
+    if ie == "YoutubeTab" || (url.contains("list=") && !url.contains("watch")) {
+        return Some(Item::Playlist { title, url: url.to_string(), subtitle: String::new(), thumb: None });
+    }
+    if id.len() != 11 {
+        return None;
+    }
+    let artist = e["artists"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|a| a.as_str())
+        .or_else(|| e["artist"].as_str())
+        .or_else(|| e["channel"].as_str())
+        .or_else(|| e["uploader"].as_str())
+        .unwrap_or("")
+        .trim_end_matches(" - Topic")
+        .to_string();
+    Some(Item::Track(Track {
+        id: id.to_string(),
+        title,
+        artist,
+        duration: e["duration"].as_f64(),
+    }))
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

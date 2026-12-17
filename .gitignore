@@ -1,0 +1,12 @@
+/target
+cache/
+tools/
+cookies.txt
+config.json
+state.json
+*.log
+YTM-Lite/
+webview/
+YTM-Lite-pour-un-pote.zip
+history.json
+crash.txt

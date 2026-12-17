@@ -1,0 +1,39 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compilation
+        run: cargo build --release --locked
+      - name: Paquet portable
+        shell: pwsh
+        run: |
+          $dir = "YTM-Lite"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/ytm-lite.exe $dir/
+          Copy-Item README.md, LICENSE, A-LIRE.txt $dir/
+          Compress-Archive -Path $dir -DestinationPath YTM-Lite-windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YTM-Lite-windows-x64
+          path: YTM-Lite-windows-x64.zip
+      - name: Publication de la version
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: YTM-Lite-windows-x64.zip
+          generate_release_notes: true

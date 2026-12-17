@@ -1,0 +1,30 @@
+﻿YTM Lite - lecteur YouTube Music léger
+=======================================
+
+INSTALLATION
+1. Dézippe le dossier YTM-Lite où tu veux, par exemple dans Documents
+   (pas dans "Program Files" : l'appli range ses réglages à côté d'elle).
+2. Double-clique sur ytm-lite.exe.
+3. Si Windows affiche "Windows a protégé votre ordinateur" :
+   clique sur "Informations complémentaires" puis "Exécuter quand même".
+   (Normal : l'appli n'est pas signée par un éditeur payant.)
+
+PREMIER LANCEMENT
+- L'appli télécharge toute seule ce dont elle a besoin (quelques secondes).
+- Une fenêtre Google s'ouvre toute seule : connecte-toi pour retrouver ta
+  bibliothèque, tes titres likés et tes playlists. Elle se ferme toute seule.
+  (Plus tard possible : bouton "Se connecter" en bas à gauche de l'appli.)
+- Sans compte, la recherche et l'écoute marchent quand même.
+
+UTILISATION
+- Ctrl + K : rechercher un titre, ouvrir une playlist, lancer une action
+- Espace : lecture / pause      Ctrl + flèches : titre suivant/précédent, volume
+- Fermer la fenêtre laisse la musique tourner (icône près de l'horloge,
+  clic droit > Quitter pour arrêter).
+- Réglages : fondu enchaîné, couleurs, démarrage avec Windows, Discord...
+
+IMPORTANT
+- Le fichier cookies.txt créé dans le dossier donne accès à ton compte Google :
+  ne le partage jamais, et ne donne jamais ton dossier YTM-Lite à quelqu'un.
+
+Détails complets : README.md
