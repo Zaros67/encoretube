@@ -841,14 +841,27 @@ impl App {
         if self.busy {
             return;
         }
+        if !self.yt.has_cookies() {
+            self.error = tr("Connecte ton compte pour importer tes playlists.").into();
+            return;
+        }
         self.busy = true;
         let (api, yt, tx, c) = (self.api.clone(), self.yt.clone(), self.job_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             // D'abord l'API de YT Music (fiable), sinon yt-dlp
-            let r = api.library_playlists().or_else(|_| {
-                yt.my_playlists().map(|items| {
-                    items.into_iter().filter_map(|i| if let Item::Playlist { title, url, .. } = i { Some((title, url)) } else { None }).collect()
-                })
+            let r = api.library_playlists().or_else(|api_err| {
+                yt.my_playlists()
+                    .map(|items| {
+                        items.into_iter().filter_map(|i| if let Item::Playlist { title, url, .. } = i { Some((title, url)) } else { None }).collect()
+                    })
+                    .map_err(|e| {
+                        config::log(&format!("import des playlists : API « {api_err} », yt-dlp « {e} »"));
+                        if expired_session(&e) || expired_session(&api_err) {
+                            tr("ta connexion Google a expiré, reconnecte ton compte").to_string()
+                        } else {
+                            api_err
+                        }
+                    })
             });
             let _ = tx.send(Job::Imported(r));
             c.request_repaint();
@@ -1144,4 +1157,9 @@ fn shuffle<T>(v: &mut [T]) {
         x ^= x << 17;
         v.swap(i, (x % (i as u64 + 1)) as usize);
     }
+}
+
+/// Erreur de YouTube indiquant une session Google refusée ou expirée
+fn expired_session(e: &str) -> bool {
+    e.contains("401") || e.contains("Unauthorized") || e.contains("refuse la connexion") || e.contains("Sign in to confirm")
 }

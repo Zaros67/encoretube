@@ -300,6 +300,8 @@ fn en(fr: &str) -> Option<&'static str> {
         "Connexion non terminée. Si Google refuse la fenêtre intégrée, utilise la méthode manuelle (cookies.txt)." => "Sign-in not completed. If Google blocks the window, use another sign-in method.",
         "Impossible d'ouvrir la fenêtre de connexion." => "Couldn't open the sign-in window.",
         "Import impossible ({}). Ajoute tes playlists par URL." => "Import failed ({}). Add your playlists by URL.",
+        "Connecte ton compte pour importer tes playlists." => "Sign in to import your playlists.",
+        "ta connexion Google a expiré, reconnecte ton compte" => "your Google session has expired, sign in again",
         "{} playlist(s) importée(s)." => "{} playlist(s) imported.",
         "« {} » ajouté à « {} »." => "\"{}\" added to \"{}\".",
         "URL de « {} » sans identifiant de playlist." => "\"{}\" URL has no playlist ID.",
