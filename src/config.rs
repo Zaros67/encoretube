@@ -70,6 +70,12 @@ pub struct Config {
     pub stream_play: bool,
     /// Précharger les 3 titres suivants (sinon seulement le suivant, peu avant la fin)
     pub preload_ahead: bool,
+    /// Automix : caler les temps pendant le fondu
+    pub automix_sync: bool,
+    /// Style de transition : 0 = fondu, 1 = mélange, 2 = montée
+    pub transition: u8,
+    /// Aléatoire intelligent (tempos proches à la suite)
+    pub smart_shuffle: bool,
     /// Afficher « Écoute… » sur Discord
     pub discord_enabled: bool,
     /// ID d'application Discord personnalisé (vide = celui de YTM Lite)
@@ -109,6 +115,9 @@ impl Default for Config {
             notify: false,
             stream_play: true,
             preload_ahead: true,
+            automix_sync: true,
+            transition: 1,
+            smart_shuffle: true,
             discord_enabled: true,
             discord_client_id: String::new(),
             ytdlp_path: String::new(),
@@ -138,6 +147,10 @@ fn config_path() -> PathBuf {
 pub const DEFAULT_DISCORD_ID: &str = "1581332544635412552";
 
 impl Config {
+    pub fn automix(&self) -> crate::player::Automix {
+        crate::player::Automix { sync: self.automix_sync, style: self.transition, smart_shuffle: self.smart_shuffle }
+    }
+
     /// ID Discord à utiliser (vide = Rich Presence désactivé)
     pub fn discord_id(&self) -> String {
         if !self.discord_enabled {

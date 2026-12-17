@@ -621,6 +621,7 @@ impl App {
                             let mut t = shown.clone();
                             crate::shuffle(&mut t);
                             let _ = self.tx.send(Cmd::PlayList(t, 0));
+                            let _ = self.tx.send(Cmd::SetShuffled(true));
                         }
                     }
                     // Filtre (inutile pour les petites listes)
@@ -686,6 +687,7 @@ impl App {
         let mut like: Option<Track> = None;
         let mut artist_req: Option<String> = None;
         let mut add_req: Option<(Track, Option<SavedPlaylist>)> = None;
+        let bpm = self.bpm.clone();
         let (results, tx, thumbs, liked, playlists) = (&self.results, &self.tx, &mut self.thumbs, &self.liked, &self.cfg.playlists);
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, visible.len(), |ui, range| {
@@ -743,6 +745,10 @@ impl App {
                         // Durée
                         if let Some(d) = t.duration {
                             p.text(egui::pos2(rect.right() - 96.0, cy), egui::Align2::RIGHT_CENTER, crate::fmt_time(d), k::regular(12.0), TEXT_WEAK);
+                        }
+                        // Tempo, une fois le titre analysé
+                        if let Some(b) = bpm.get(&t.id) {
+                            p.text(egui::pos2(rect.right() - 150.0, cy), egui::Align2::RIGHT_CENTER, format!("{:.0}", b), k::regular(11.0), TEXT_FAINT);
                         }
                         // Actions au survol
                         let mut acted = false;
@@ -1213,6 +1219,9 @@ impl App {
                                 self.seek_drag = None;
                             }
                             ui.add_sized([40.0, 14.0], egui::Label::new(RichText::new(crate::fmt_time(st.dur)).size(11.0).color(TEXT_FAINT)));
+                            if let Some(b) = st.index.and_then(|i| st.queue.get(i)).and_then(|t| st.bpm.get(&t.id)) {
+                                ui.label(RichText::new(format!("{b:.0} BPM")).size(10.5).color(TEXT_FAINT));
+                            }
                         });
                     });
                 });
@@ -1323,6 +1332,26 @@ impl App {
                             changed = true;
                         }
                     });
+                    k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
+                    let mut mix_changed = false;
+                    k::setting_row(ui, tr("Automix"), tr("Cale le tempo et les temps du titre suivant sur le titre en cours, comme un DJ (tempos à moins de 6 % d'écart)."), |ui| {
+                        mix_changed |= k::toggle(ui, &mut self.cfg.automix_sync).changed();
+                    });
+                    k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
+                    k::setting_row(ui, tr("Style de transition"), tr("Fondu : classique. Mélange : les basses s'échangent au milieu. Montée : le titre suivant s'ouvre peu à peu."), |ui| {
+                        if let Some(i) = k::segmented(ui, &[(tr("Fondu"), None), (tr("Mélange"), None), (tr("Montée"), None)], self.cfg.transition as usize) {
+                            self.cfg.transition = i as u8;
+                            mix_changed = true;
+                        }
+                    });
+                    k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
+                    k::setting_row(ui, tr("Aléatoire intelligent"), tr("En aléatoire, enchaîne de préférence des titres au tempo proche parmi ceux déjà prêts."), |ui| {
+                        mix_changed |= k::toggle(ui, &mut self.cfg.smart_shuffle).changed();
+                    });
+                    if mix_changed {
+                        let _ = self.tx.send(Cmd::SetAutomix(self.cfg.automix()));
+                        changed = true;
+                    }
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
                     k::setting_row(ui, tr("Fondu intelligent"), tr("Coupe les silences de début et de fin pour enchaîner sans trou."), |ui| {
                         if k::toggle(ui, &mut self.cfg.trim_silence).changed() {

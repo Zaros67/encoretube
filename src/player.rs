@@ -50,6 +50,9 @@ pub enum Cmd {
     SetStream(bool),
     /// Préchargement de 3 titres (sinon seulement le suivant, peu avant la fin)
     SetPreload(bool),
+    SetAutomix(Automix),
+    /// La file vient du bouton Aléatoire (l'aléatoire intelligent peut la réordonner)
+    SetShuffled(bool),
     /// Vide le cache audio (sauf le titre en cours et ceux préchargés)
     ClearCache,
     /// Nouvel ID Discord (vide = désactivé), appliqué tout de suite
@@ -69,6 +72,8 @@ pub struct Shared {
     pub status: String,
     /// État des titres suivants : 0 = en attente, 1 = téléchargement, 2 = prêt
     pub preload: Vec<u8>,
+    /// Tempo des titres déjà analysés (identifiant → BPM)
+    pub bpm: Arc<HashMap<String, f32>>,
 }
 
 pub struct Settings {
@@ -85,6 +90,7 @@ pub struct Settings {
     pub notify: bool,
     pub stream: bool,
     pub preload_ahead: bool,
+    pub automix: Automix,
     pub hwnd: Option<isize>,
 }
 
@@ -118,6 +124,12 @@ struct Deck {
     end: f64,
     /// Gain d'égalisation du volume propre à ce titre
     gain: f32,
+    /// Analyse (tempo, temps…)
+    an: Analysis,
+    /// Filtres de transition de ce titre
+    fx: Arc<crate::fx::FxCtrl>,
+    /// Vitesse de lecture (≠ 1 pendant un enchaînement calé, puis revient à 1)
+    speed: f32,
 }
 
 struct Fade {
@@ -126,6 +138,34 @@ struct Fade {
     len: f64,
     id: String,
     gain: f32,
+    fx: Arc<crate::fx::FxCtrl>,
+    style: u8,
+}
+
+/// Réglages de l'Automix
+#[derive(Clone, Copy, Debug)]
+pub struct Automix {
+    /// Caler les temps des deux titres pendant le fondu
+    pub sync: bool,
+    /// Style de transition : 0 = fondu, 1 = mélange (échange des basses), 2 = montée
+    pub style: u8,
+    /// En aléatoire, choisir parmi les titres préparés celui dont le tempo colle le mieux
+    pub smart_shuffle: bool,
+}
+
+/// Écart de tempo maximal pour caler les temps (la vitesse du titre entrant est ajustée)
+const MAX_TEMPO_GAP: f32 = 0.06;
+
+/// Rapport de tempo ramené près de 1 (un titre à 70 BPM se cale sur un titre à 140)
+fn tempo_ratio(out_bpm: f32, in_bpm: f32) -> f32 {
+    let mut r = out_bpm / in_bpm;
+    while r > 1.41 {
+        r /= 2.0;
+    }
+    while r < 0.707 {
+        r *= 2.0;
+    }
+    r
 }
 
 enum Event {
@@ -145,6 +185,16 @@ struct Engine {
     index: Option<usize>,
     current: Option<Deck>,
     fade_in: Option<(Instant, f64)>,
+    /// Style de la transition en cours (titre entrant)
+    fade_style: u8,
+    /// Prochaine transition automatique : style, position de départ dans le titre entrant, vitesse
+    next_mix: Option<(u8, Option<f64>, f32)>,
+    automix: Automix,
+    shuffled: bool,
+    /// Aléatoire intelligent déjà appliqué pour ce titre
+    smart_done: Option<usize>,
+    bpm: HashMap<String, f32>,
+    bpm_dirty: bool,
     fading_out: Vec<Fade>,
     ready: HashMap<String, (PathBuf, Analysis)>,
     pending: HashSet<String>,
@@ -193,6 +243,7 @@ impl Engine {
         cmd_tx: Sender<Cmd>,
         repaint: Box<dyn Fn() + Send>,
     ) -> Self {
+        let cached = if s.cache_mb > 0 { cached_bpm(yt.cache_dir()) } else { HashMap::new() };
         let (ev_tx, ev_rx) = channel();
         let media = create_media_controls(s.hwnd, cmd_tx);
         Self {
@@ -206,6 +257,13 @@ impl Engine {
             index: None,
             current: None,
             fade_in: None,
+            fade_style: 0,
+            next_mix: None,
+            automix: s.automix,
+            shuffled: false,
+            smart_done: None,
+            bpm: cached,
+            bpm_dirty: true,
             fading_out: Vec::new(),
             ready: HashMap::new(),
             pending: HashSet::new(),
@@ -293,14 +351,16 @@ impl Engine {
             f.player.stop();
         }
         if let Some(d) = self.current.take() {
-            let pos = d.player.get_pos();
+            let pos = Duration::from_secs_f64(d.fx.pos());
             let path = self.ready.get(&d.track.id).map(|(p, _)| p.clone());
             d.player.stop();
             let source = path.and_then(|p| std::fs::File::open(p).ok()).and_then(|f| Decoder::try_from(f).ok());
             if let Some(source) = source {
                 let player = Player::connect_new(sink.mixer());
                 player.set_volume(self.gain() * d.gain);
-                player.append(source);
+                player.append(crate::fx::FxSource::new(source, d.fx.clone()));
+                d.fx.reset();
+                d.fx.set_rate(d.speed);
                 let _ = player.try_seek(pos);
                 if self.paused {
                     player.pause();
@@ -326,7 +386,7 @@ impl Engine {
     fn save_state(&mut self) {
         self.last_save = Instant::now();
         let Some(i) = self.index else { return };
-        let pos = self.current.as_ref().map(|d| d.player.get_pos().as_secs_f64()).unwrap_or(0.0);
+        let pos = self.current.as_ref().map(|d| d.fx.pos()).unwrap_or(0.0);
         let state = SavedState { queue: self.queue.clone(), index: i, pos };
         if let Ok(s) = serde_json::to_string(&state) {
             let _ = std::fs::write(state_path(), s);
@@ -339,6 +399,8 @@ impl Engine {
         match cmd {
             Cmd::PlayList(tracks, i) => {
                 self.queue = tracks;
+                self.shuffled = false;
+                self.smart_done = None;
                 self.queue_dirty = true;
                 self.radio_loading = false;
                 self.request(i, MANUAL_FADE);
@@ -405,7 +467,7 @@ impl Engine {
                 }
             }
             Cmd::Prev => {
-                let pos = self.current.as_ref().map(|d| d.player.get_pos().as_secs_f64()).unwrap_or(0.0);
+                let pos = self.current.as_ref().map(|d| d.fx.pos()).unwrap_or(0.0);
                 match self.index {
                     Some(i) if pos < 3.0 && i > 0 => self.request(i - 1, MANUAL_FADE),
                     _ => self.seek(0.0),
@@ -429,6 +491,8 @@ impl Engine {
             Cmd::SetNotify(b) => self.notify = b,
             Cmd::SetStream(b) => self.stream = b,
             Cmd::SetPreload(b) => self.preload_ahead = b,
+            Cmd::SetAutomix(a) => self.automix = a,
+            Cmd::SetShuffled(b) => self.shuffled = b,
             Cmd::SetCacheSize(mb) => {
                 self.cache_mb = mb;
                 self.trim_disk_cache();
@@ -556,6 +620,10 @@ impl Engine {
         match ev {
             Event::Downloaded(id, Ok(entry)) => {
                 self.pending.remove(&id);
+                if let Some(b) = entry.1.bpm {
+                    self.bpm.insert(id.clone(), b);
+                    self.bpm_dirty = true;
+                }
                 self.dl_done.remove(&id);
                 // Titre lu en flux : on connaît maintenant sa vraie fin (silence final)
                 if let Some(d) = self.current.as_mut().filter(|d| d.track.id == id && self.streaming) {
@@ -656,7 +724,9 @@ impl Engine {
                 f.player.stop();
                 false
             } else {
-                f.player.set_volume(vol * f.gain * ((t as f32) * FRAC_PI_2).cos());
+                let (v, hp, lp) = curve_out(f.style, t as f32);
+                f.player.set_volume(vol * f.gain * v);
+                f.fx.set(hp, lp);
                 true
             }
         });
@@ -664,9 +734,24 @@ impl Engine {
             let t = (now - start).as_secs_f64() / len;
             if t >= 1.0 {
                 d.player.set_volume(vol * d.gain);
+                d.fx.reset();
                 self.fade_in = None;
             } else {
-                d.player.set_volume(vol * d.gain * ((t as f32) * FRAC_PI_2).sin());
+                let (v, hp, lp) = curve_in(self.fade_style, t as f32);
+                d.player.set_volume(vol * d.gain * v);
+                d.fx.set(hp, lp);
+            }
+        }
+        // Après un enchaînement calé, la vitesse revient doucement à la normale (≈ 3 s)
+        if self.fade_in.is_none() {
+            if let Some(d) = self.current.as_mut() {
+                if (d.speed - 1.0).abs() > 0.0005 {
+                    d.speed += (1.0 - d.speed) * 0.013;
+                    if (d.speed - 1.0).abs() <= 0.0005 {
+                        d.speed = 1.0;
+                    }
+                    d.fx.set_rate(d.speed);
+                }
             }
         }
         self.cleanup_cache();
@@ -675,7 +760,7 @@ impl Engine {
             return;
         }
         let (Some(i), Some(d)) = (self.index, &self.current) else { return };
-        let pos = d.player.get_pos().as_secs_f64();
+        let pos = d.fx.pos();
         let dur = d.dur;
         // Fin réelle : le silence final ne compte pas (fondu sans trou)
         let remaining = d.end - pos;
@@ -726,17 +811,70 @@ impl Engine {
             }
         }
 
+        // 4 bis. Aléatoire intelligent (avant de choisir la transition)
+        if next.is_some_and(|n| n == i + 1) {
+            self.smart_shuffle(i, remaining);
+        }
+
         // 5. Fondu enchaîné automatique
         if let (None, Some(next)) = (self.want_play, next) {
             let cf = self.crossfade as f64;
             let next_ready = self.ready.contains_key(&self.queue[next].id);
-            if cf > 0.0 && next_ready && dur > cf * 2.0 && remaining <= cf && self.fade_in.is_none() {
-                self.start(next, remaining.max(0.5));
-                return;
+            if cf > 0.0 && next_ready && dur > cf * 2.0 && self.fade_in.is_none() {
+                let (start_at, len, sync) = self.plan_mix(next, cf);
+                if pos >= start_at {
+                    // Titre entrant : on se place sur son premier temps, décalé du retard pris
+                    // depuis le temps prévu, pour que les temps tombent ensemble
+                    let seek = sync.map(|(beat, rate)| (beat + (pos - start_at) * rate as f64, rate));
+                    let len = if sync.is_some() { len } else { (d_end(&self.current) - pos).clamp(0.5, len) };
+                    self.next_mix = Some((self.automix.style, seek.map(|s| s.0), seek.map(|s| s.1).unwrap_or(1.0)));
+                    self.start(next, len);
+                    return;
+                }
             }
             if ended {
                 // Silence final coupé sans fondu possible : petit fondu de 0,3 s
                 self.request(next, if self.player_empty() { 0.0 } else { 0.3 });
+            }
+        }
+    }
+
+    /// Prépare l'enchaînement vers `next` : (position de départ dans le titre en cours,
+    /// durée du fondu, calage éventuel = (premier temps du titre entrant, vitesse))
+    fn plan_mix(&self, next: usize, cf: f64) -> (f64, f64, Option<(f64, f32)>) {
+        let Some(d) = &self.current else { return (f64::MAX, cf, None) };
+        if !self.automix.sync || self.streaming {
+            return (d.end - cf, cf, None);
+        }
+        let an_in = self.ready.get(&self.queue[next].id).map(|(_, a)| *a);
+        mix_plan(&d.an, d.end, d.fx.pos(), an_in.as_ref(), self.trim_silence, cf)
+    }
+
+    /// Aléatoire intelligent : parmi les titres déjà prêts juste après, on avance celui
+    /// dont le tempo colle le mieux au titre en cours (une fois par titre)
+    fn smart_shuffle(&mut self, i: usize, remaining: f64) {
+        if !(self.automix.smart_shuffle && self.shuffled) || self.smart_done == Some(i) || remaining > 40.0 {
+            return;
+        }
+        self.smart_done = Some(i);
+        let Some(b_out) = self.current.as_ref().and_then(|d| d.an.bpm) else { return };
+        let gap = |j: usize| -> Option<f32> {
+            let t = self.queue.get(j)?;
+            let b = self.ready.get(&t.id)?.1.bpm?;
+            Some((tempo_ratio(b_out, b) - 1.0).abs())
+        };
+        let first = gap(i + 1).unwrap_or(f32::MAX);
+        if first <= MAX_TEMPO_GAP / 2.0 {
+            return;
+        }
+        let best = (i + 2..(i + 1 + PRELOAD).min(self.queue.len()))
+            .filter_map(|j| gap(j).map(|g| (j, g)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((j, g)) = best {
+            if g <= MAX_TEMPO_GAP && g < first {
+                let t = self.queue.remove(j);
+                self.queue.insert(i + 1, t);
+                self.queue_dirty = true;
             }
         }
     }
@@ -774,7 +912,7 @@ impl Engine {
         };
         self.streaming = true;
         // Analyse inconnue pour l'instant : pas de coupe de silence ni d'égalisation sur ce titre
-        self.launch(i, fade, source, Analysis { lead: 0.0, end: None, gain: 1.0 });
+        self.launch(i, fade, source, Analysis::default());
         true
     }
 
@@ -793,9 +931,19 @@ impl Engine {
         };
         let player = Player::connect_new(self.sink.mixer());
         player.set_volume(if fade > 0.0 { 0.0 } else { self.gain() * track_gain });
-        player.append(source);
+        let fx = crate::fx::FxCtrl::new();
+        let (style, mix_seek, speed) = self.next_mix.take().unwrap_or((0, None, 1.0));
+        if fade > 0.0 {
+            // Filtres de départ du titre entrant (avant le premier son, pas d'à-coup)
+            let (_, hp, lp) = curve_in(style, 0.0);
+            fx.set(hp, lp);
+        }
+        player.append(crate::fx::FxSource::new(source, fx.clone()));
+        fx.set_rate(speed);
         if let Some(p) = self.resume_seek.take() {
             let _ = player.try_seek(Duration::from_secs_f64(p));
+        } else if let Some(p) = mix_seek {
+            let _ = player.try_seek(Duration::from_secs_f64(p.max(0.0)));
         } else if self.trim_silence && an.lead > 0.0 {
             // Saute le silence d'ouverture
             let _ = player.try_seek(Duration::from_secs_f64(an.lead));
@@ -808,7 +956,7 @@ impl Engine {
         let prev_id = self.current.as_ref().map(|d| d.track.id.clone());
         if let Some(old) = self.current.take() {
             if fade > 0.0 {
-                self.fading_out.push(Fade { player: old.player, start: Instant::now(), len: fade, id: old.track.id, gain: old.gain });
+                self.fading_out.push(Fade { player: old.player, start: Instant::now(), len: fade, id: old.track.id, gain: old.gain, fx: old.fx, style });
             } else {
                 old.player.stop();
             }
@@ -820,6 +968,7 @@ impl Engine {
             }
         }
         self.fade_in = if fade > 0.0 { Some((Instant::now(), fade)) } else { None };
+        self.fade_style = style;
         if !start_paused {
             // Notification seulement pour un nouveau titre, fenêtre en arrière-plan
             let same = prev_id.as_deref() == Some(track.id.as_str());
@@ -829,7 +978,7 @@ impl Engine {
             crate::history::add(&track);
         }
         self.trim_disk_cache();
-        self.current = Some(Deck { player, track, dur, end, gain: track_gain });
+        self.current = Some(Deck { player, track, dur, end, gain: track_gain, an, fx, speed });
         self.index = Some(i);
         self.paused = start_paused;
         self.status.clear();
@@ -891,6 +1040,9 @@ impl Engine {
         if std::mem::take(&mut self.queue_dirty) {
             s.queue = Arc::new(self.queue.clone());
         }
+        if std::mem::take(&mut self.bpm_dirty) {
+            s.bpm = Arc::new(self.bpm.clone());
+        }
         s.index = self.index;
         s.paused = self.paused;
         s.loading = self.want_play.is_some();
@@ -911,7 +1063,7 @@ impl Engine {
         }
         s.status.clone_from(&self.status);
         if let Some(d) = &self.current {
-            s.pos = d.player.get_pos().as_secs_f64();
+            s.pos = d.fx.pos();
             s.dur = d.dur;
         } else {
             s.pos = 0.0;
@@ -934,7 +1086,7 @@ impl Engine {
 
     fn update_integrations(&mut self, new_track: bool) {
         let Some(d) = &self.current else { return };
-        let pos = d.player.get_pos();
+        let pos = Duration::from_secs_f64(d.fx.pos());
         let (track, dur, paused) = (d.track.clone(), d.dur, self.paused);
 
         if let Some(m) = &mut self.media {
@@ -1049,4 +1201,172 @@ fn default_device_id() -> String {
         .and_then(|d| rodio::DeviceTrait::id(&d).ok())
         .map(|i| format!("{i:?}"))
         .unwrap_or_default()
+}
+
+/// Tempo des titres déjà dans le cache audio persistant (lu dans leurs fichiers d'analyse)
+fn cached_bpm(dir: &std::path::Path) -> HashMap<String, f32> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .filter_map(|e| {
+                    let id = e.path().file_stem()?.to_str()?.to_string();
+                    let a: Analysis = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+                    Some((id, a.bpm?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fin réelle du titre en cours
+fn d_end(d: &Option<Deck>) -> f64 {
+    d.as_ref().map(|d| d.end).unwrap_or(0.0)
+}
+
+/// Basses coupées pendant un mélange (Hz)
+const SWAP_HP: f32 = 300.0;
+
+/// Titre sortant : (volume, passe-haut, passe-bas) à l'instant t ∈ [0, 1] du fondu
+fn curve_out(style: u8, t: f32) -> (f32, f32, f32) {
+    use crate::fx::{HP_OFF, LP_OFF};
+    match style {
+        // Mélange : plein volume jusqu'au milieu, puis on lui retire ses basses et il s'efface
+        1 => {
+            let swap = ((t - 0.45) / 0.1).clamp(0.0, 1.0);
+            let hp = HP_OFF * (SWAP_HP / HP_OFF).powf(swap);
+            let v = if t < 0.5 { 1.0 } else { ((t - 0.5) * 2.0 * FRAC_PI_2).cos() };
+            (v, hp, LP_OFF)
+        }
+        // Montée : le titre sortant s'amincit (passe-haut qui grimpe) et s'efface sur la fin
+        2 => {
+            let hp = HP_OFF * (1500.0 / HP_OFF).powf(t.powf(1.5));
+            let v = if t < 0.6 { 1.0 } else { ((t - 0.6) / 0.4 * FRAC_PI_2).cos() };
+            (v, hp, LP_OFF)
+        }
+        _ => ((t * FRAC_PI_2).cos(), HP_OFF, LP_OFF),
+    }
+}
+
+/// Titre entrant : (volume, passe-haut, passe-bas) à l'instant t ∈ [0, 1] du fondu
+fn curve_in(style: u8, t: f32) -> (f32, f32, f32) {
+    use crate::fx::{HP_OFF, LP_OFF};
+    match style {
+        // Mélange : entre sans ses basses, puis les récupère au milieu (échange des basses)
+        1 => {
+            let swap = ((t - 0.45) / 0.1).clamp(0.0, 1.0);
+            let hp = SWAP_HP * (HP_OFF / SWAP_HP).powf(swap);
+            let v = ((t * 2.0).min(1.0) * FRAC_PI_2).sin();
+            (v, hp, LP_OFF)
+        }
+        // Montée : arrive étouffé (passe-bas) et s'ouvre progressivement
+        2 => {
+            let lp = 250.0 * (LP_OFF / 250.0).powf(t * t);
+            ((t * FRAC_PI_2).sin(), HP_OFF, lp)
+        }
+        _ => ((t * FRAC_PI_2).sin(), HP_OFF, LP_OFF),
+    }
+}
+
+/// Calcul de l'enchaînement (sans état, testable) : voir `Engine::plan_mix`
+fn mix_plan(an_out: &Analysis, end_out: f64, pos: f64, an_in: Option<&Analysis>, trim: bool, cf: f64) -> (f64, f64, Option<(f64, f32)>) {
+    let simple = (end_out - cf, cf, None);
+    let Some(an_in) = an_in else { return simple };
+    let (Some(b_out), Some(b_in)) = (an_out.bpm, an_in.bpm) else { return simple };
+    let rate = tempo_ratio(b_out, b_in);
+    if (rate - 1.0).abs() > MAX_TEMPO_GAP {
+        return simple;
+    }
+    // Durée du fondu en temps entiers (multiple de 4, au moins 8 temps)
+    let p_out = 60.0 / b_out as f64;
+    let beats = ((cf / p_out / 4.0).round() * 4.0).max(8.0);
+    let len = beats * p_out;
+    // Départ sur un temps (début de mesure) du titre en cours, assez tôt pour finir avant sa fin
+    let k = ((end_out - len - an_out.beat) / p_out).floor();
+    let k = (k / 4.0).floor() * 4.0;
+    if k < 0.0 {
+        return simple;
+    }
+    let start_at = an_out.beat + k * p_out;
+    if start_at + 0.1 < pos {
+        return simple;
+    }
+    // Premier temps du titre entrant après son silence d'ouverture
+    let p_in = 60.0 / b_in as f64;
+    let lead = if trim { an_in.lead } else { 0.0 };
+    let mut beat = an_in.beat;
+    if beat < lead {
+        beat += ((lead - beat) / p_in).ceil() * p_in;
+    }
+    (start_at, len, Some((beat, rate)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rodio::{Decoder, Source};
+
+    /// Pistes synthétiques A (sortant) et B (entrant) : les grosses caisses de B, jouées à la
+    /// vitesse calculée et à partir du point calculé, doivent tomber sur les temps de A
+    /// Où tombe vraiment la première attaque d'un fichier décodé (décalage du décodeur AAC)
+    #[test]
+    fn premiere_attaque() {
+        let Ok(a) = std::env::var("YTM_TEST_MIX_A") else { return };
+        let src = Decoder::try_from(std::fs::File::open(&a).unwrap()).unwrap();
+        let (sr, ch) = (src.sample_rate().get() as f64, src.channels().get() as usize);
+        let mono: Vec<f32> = src.take((sr * 3.0) as usize * ch).collect::<Vec<_>>().chunks(ch).map(|f| f[0] as f32).collect();
+        let first = mono.iter().position(|x| x.abs() > 0.02).unwrap();
+        println!("première attaque à {:.4} s", first as f64 / sr);
+    }
+
+    #[test]
+    fn temps_cales() {
+        let (Ok(a), Ok(b)) = (std::env::var("YTM_TEST_MIX_A"), std::env::var("YTM_TEST_MIX_B")) else { return };
+        let (pa, pb) = (std::path::Path::new(&a), std::path::Path::new(&b));
+        let (an_a, an_b) = (crate::analysis::analyze(pa), crate::analysis::analyze(pb));
+        let end_a = 60.0;
+        // Le lecteur déclenche avec un peu de retard (tick de 40 ms) : on le simule
+        let (start_at, len, sync) = mix_plan(&an_a, end_a, 0.0, Some(&an_b), true, 8.0);
+        let (beat, rate) = sync.expect("tempos proches : calage attendu");
+        let late = 0.031;
+        let seek = beat + late * rate as f64;
+        println!("A {:?}/{:.3}  B {:?}/{:.3}  départ {start_at:.3} durée {len:.3} vitesse {rate:.4}", an_a.bpm, an_a.beat, an_b.bpm, an_b.beat);
+
+        // Rendu du titre entrant seul, à partir du point de départ réel
+        let ctrl = crate::fx::FxCtrl::new();
+        ctrl.set_rate(rate);
+        let mut src = crate::fx::FxSource::new(Decoder::try_from(std::fs::File::open(pb).unwrap()).unwrap(), ctrl);
+        src.try_seek(std::time::Duration::from_secs_f64(seek)).unwrap();
+        let (sr, ch) = (src.sample_rate().get() as f64, src.channels().get() as usize);
+        let frames = (len * sr) as usize;
+        let mono: Vec<f32> = src.take(frames * ch).collect::<Vec<_>>().chunks(ch).map(|f| f.iter().map(|x| *x as f32).sum::<f32>() / ch as f32).collect();
+        // Attaques : énergie par blocs de 2 ms, montée brusque
+        let blk = (sr * 0.002) as usize;
+        let env: Vec<f32> = mono.chunks(blk).map(|c| c.iter().map(|x| x * x).sum::<f32>()).collect();
+        let max = env.iter().copied().fold(0f32, f32::max);
+        let mut hits = vec![];
+        let mut i = 1;
+        while i < env.len() {
+            if env[i] > max * 0.3 && env[i - 1] < max * 0.1 {
+                hits.push(i as f64 * 0.002);
+                i += (0.15 / 0.002) as usize;
+            }
+            i += 1;
+        }
+        // Temps de A pendant la transition, vus depuis le départ réel (start_at + late)
+        let p_a = 60.0 / an_a.bpm.unwrap() as f64;
+        let mut errs: Vec<f64> = hits
+            .iter()
+            .filter(|h| **h > 0.05)
+            .map(|h| {
+                let d = ((start_at + late + h - an_a.beat) / p_a).rem_euclid(1.0);
+                d.min(1.0 - d) * p_a
+            })
+            .collect();
+        errs.sort_by(f64::total_cmp);
+        let (med, max) = (errs[errs.len() / 2], errs[errs.len() - 1]);
+        println!("{} grosses caisses, écart médian {:.1} ms, max {:.1} ms", errs.len(), med * 1000.0, max * 1000.0);
+        assert!(errs.len() >= 12, "trop peu d'attaques détectées");
+        assert!(med < 0.02 && max < 0.05, "temps décalés : médian {:.0} ms, max {:.0} ms", med * 1000.0, max * 1000.0);
+    }
 }

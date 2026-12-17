@@ -59,6 +59,15 @@ fn en(fr: &str) -> Option<&'static str> {
     Some(match fr {
         // Navigation
         "Accueil" => "Home",
+        "Automix" => "Automix",
+        "Cale le tempo et les temps du titre suivant sur le titre en cours, comme un DJ (tempos à moins de 6 % d'écart)." => "Matches the next song's tempo and beats to the current one, like a DJ (tempos within 6%).",
+        "Style de transition" => "Transition style",
+        "Fondu : classique. Mélange : les basses s'échangent au milieu. Montée : le titre suivant s'ouvre peu à peu." => "Fade: classic. Blend: basslines swap halfway. Rise: the next song opens up gradually.",
+        "Fondu" => "Fade",
+        "Mélange" => "Blend",
+        "Montée" => "Rise",
+        "Aléatoire intelligent" => "Smart shuffle",
+        "En aléatoire, enchaîne de préférence des titres au tempo proche parmi ceux déjà prêts." => "In shuffle, prefers songs with a close tempo among those already prepared.",
         "La croix" => "Close button",
         "Quitter arrête tout. Zone de notification : la musique continue, l'icône reste près de l'horloge." => "Quit stops everything. Notification area: music keeps playing, the icon stays next to the clock.",
         "Zone de notification" => "Notification area",

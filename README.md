@@ -32,12 +32,16 @@ Presque tous les clients YouTube Music pour PC embarquent un navigateur complet 
 |---|---|---|
 | Mémoire | ~500 Mo, plusieurs processus | **~90 Mo**, un processus |
 | Fondu enchaîné | non | **oui, réglable 0 à 12 s, intelligent** |
+| Automix (temps calés comme un DJ) | non | **oui, sur toutes tes playlists** |
 | Volume égalisé entre les titres | non | **oui** |
 | Skip | attente à chaque titre | **3 titres préchargés, lecture immédiate** |
 
 ## Ce qu'il sait faire
 
 **Lecture**
+- **Automix** : le tempo et les temps du titre suivant sont calés sur le titre en cours, la transition dure un nombre entier de mesures, et la vitesse revient doucement à la normale ensuite
+- **Styles de transition** : *Fondu*, *Mélange* (les basses s'échangent au milieu) ou *Montée* (le titre suivant s'ouvre peu à peu)
+- **Aléatoire intelligent** : en aléatoire, les titres au tempo proche s'enchaînent de préférence
 - **Fondu enchaîné** réglable, **fondu intelligent** qui coupe les silences de début et de fin, **volume égalisé** d'un titre à l'autre
 - **Lecture immédiate** : un titre démarre pendant son téléchargement, et les **3 suivants sont préchargés** pour des skips instantanés
 - **Cache audio** optionnel (200 Mo à 1 Go) : tes titres préférés se relancent sans téléchargement
@@ -189,6 +193,7 @@ YTM Lite est un projet personnel **non officiel**, sans lien avec YouTube ni Goo
 
 **YTM Lite** is a lightweight, native YouTube Music player for Windows, written in Rust (egui + rodio): no Electron, no embedded browser, about 90 MB of RAM.
 
+- **Automix**: beat-matched transitions (tempo and beats aligned, length in whole bars), with *Fade*, *Blend* (bass swap) or *Rise* styles, and **smart shuffle** that favours close tempos
 - **Real crossfade** (0–12 s), smart crossfade that trims silences, **loudness leveling**
 - **Instant playback** while downloading, **3 songs preloaded** for instant skips, optional **audio cache**
 - Built-in Google sign-in: **liked songs, playlists, Premium 256 kbps AAC**, likes, add to / create playlists

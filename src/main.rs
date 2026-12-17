@@ -2,6 +2,7 @@
 
 mod analysis;
 mod audio_cache;
+mod fx;
 mod history;
 mod i18n;
 mod config;
@@ -331,6 +332,8 @@ struct App {
     mini: bool,
     mini_shown: bool,
     mini_state: Arc<mini::Mini>,
+    /// Tempo des titres analysés (copie légère de l'état du lecteur)
+    bpm: Arc<std::collections::HashMap<String, f32>>,
     /// Panneau de droite : paroles au lieu de la file
     show_lyrics: bool,
     /// Paroles du titre affiché : (id, None = chargement, Some(Ok(None)) = pas de paroles)
@@ -404,6 +407,7 @@ impl App {
                 notify: cfg.notify,
                 stream: cfg.stream_play,
                 preload_ahead: cfg.preload_ahead,
+                automix: cfg.automix(),
                 hwnd,
             },
             move || {
@@ -483,6 +487,7 @@ impl App {
             mini: false,
             mini_shown: false,
             mini_state: mini_state.clone(),
+            bpm: Arc::default(),
             show_lyrics: false,
             lyrics: None,
         };
@@ -965,7 +970,13 @@ impl App {
                 "Paroles fictives (mode démo)".into(),
             )))),
         ));
-        self.demo = Some(Shared { queue: Arc::new(tracks), index: Some(0), pos: 128.0, dur: 366.0, preload: vec![2, 1, 0], ..Default::default() });
+        let bpm: std::collections::HashMap<String, f32> = [128.0, 170.0, 124.0, 126.0, 128.0, 128.0, 126.0, 115.0, 122.0, 126.0]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| [0, 1, 2, 3, 6].contains(i))
+            .map(|(i, b)| (format!("demo{i:07}"), *b))
+            .collect();
+        self.demo = Some(Shared { queue: Arc::new(tracks), index: Some(0), pos: 128.0, dur: 366.0, preload: vec![2, 1, 0], bpm: Arc::new(bpm), ..Default::default() });
         // Le mini-lecteur lit l'état partagé : on lui donne aussi la démo
         if let Some(d) = &self.demo {
             *self.shared.lock().unwrap() = d.clone();
@@ -1039,6 +1050,7 @@ impl eframe::App for App {
             None => self.shared.lock().unwrap().clone(),
         };
         let playing = st.index.and_then(|i| st.queue.get(i)).cloned();
+        self.bpm = st.bpm.clone();
         if self.demo.is_none() {
             self.update_ambiance(playing.as_ref());
         }
