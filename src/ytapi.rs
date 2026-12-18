@@ -167,6 +167,32 @@ impl YtApi {
         Ok((!text.trim().is_empty()).then_some((text, source)))
     }
 
+    /// Titres d'une playlist via l'API de YT Music (avec le compte : marche aussi
+    /// pour les playlists privées). Secours quand yt-dlp ne la trouve pas.
+    pub fn playlist_tracks(&self, playlist_id: &str, limit: usize) -> Result<Vec<Item>, String> {
+        let browse_id = if playlist_id.starts_with("VL") { playlist_id.to_string() } else { format!("VL{playlist_id}") };
+        let mut r = self.post("browse", json!({ "browseId": browse_id }))?;
+        if let Some(alert) = find_alert(&r) {
+            return Err(alert);
+        }
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            let before = out.len();
+            collect_items(&r, &mut out);
+            if out.len() >= limit || out.len() == before {
+                break;
+            }
+            let Some(token) = continuation_token(&r) else { break };
+            r = self.post("browse", json!({ "continuation": token }))?;
+        }
+        out.retain(|i| matches!(i, Item::Track(_)));
+        out.truncate(limit);
+        if out.is_empty() {
+            return Err("playlist vide ou introuvable".into());
+        }
+        Ok(out)
+    }
+
     pub fn resolve(&self, kind: &str, id: &str) -> Result<String, String> {
         let r = self.post_with("browse", json!({ "browseId": id }), false)?;
         let found = match kind {
@@ -206,6 +232,9 @@ fn collect_items(v: &Value, out: &mut Vec<Item>) {
                     .or_else(|| cols[0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str());
                 if let (Some(vid), true) = (video, id.is_empty()) {
                     if !title.is_empty() {
+                        // Pages de playlist : la durée est dans une colonne fixe à part
+                        let fixed = text_runs(&it["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"]);
+                        let subtitle = if !subtitle.contains(':') && fixed.contains(':') { format!("{subtitle} • {fixed}") } else { subtitle };
                         out.push(Item::Track(song_from(vid, &title, &subtitle)));
                     }
                     return;
@@ -238,6 +267,41 @@ fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     match v {
         Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find_key(x, key))),
         Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}
+
+/// Jeton de la page suivante d'une liste (ancien et nouveau format de l'API)
+fn continuation_token(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(m) => {
+            if let Some(t) = m.get("continuationCommand").and_then(|c| c["token"].as_str()) {
+                return Some(t.to_string());
+            }
+            if let Some(t) = m.get("nextContinuationData").and_then(|c| c["continuation"].as_str()) {
+                return Some(t.to_string());
+            }
+            m.values().find_map(continuation_token)
+        }
+        Value::Array(a) => a.iter().find_map(continuation_token),
+        _ => None,
+    }
+}
+
+/// Message d'erreur affiché par YouTube dans la réponse (« Cette playlist n'existe pas »…)
+fn find_alert(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(m) => {
+            if let Some(a) = m.get("alertRenderer").or_else(|| m.get("alertWithButtonRenderer")) {
+                if a["type"].as_str() == Some("ERROR") {
+                    let t = text_runs(&a["text"]);
+                    let t = if t.is_empty() { a["text"]["simpleText"].as_str().unwrap_or_default().to_string() } else { t };
+                    return Some(if t.is_empty() { "YouTube refuse cette playlist".into() } else { t });
+                }
+            }
+            m.values().find_map(find_alert)
+        }
+        Value::Array(a) => a.iter().find_map(find_alert),
         _ => None,
     }
 }
@@ -322,6 +386,32 @@ fn song_from(id: &str, title: &str, subtitle: &str) -> Track {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_de_playlist() {
+        let v = serde_json::json!({ "contents": { "x": [
+            { "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": "abc" },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Titre A" }] } } },
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artiste A" }] } } }
+                ],
+                "fixedColumns": [{ "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "3:30" }] } } }]
+            } },
+            { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "TOK" } } } }
+        ] } });
+        let mut out = Vec::new();
+        super::collect_items(&v, &mut out);
+        match &out[0] {
+            crate::ytdlp::Item::Track(t) => {
+                assert_eq!((t.title.as_str(), t.artist.as_str(), t.duration), ("Titre A", "Artiste A", Some(210.0)))
+            }
+            _ => panic!(),
+        }
+        assert_eq!(super::continuation_token(&v).as_deref(), Some("TOK"));
+        let err = serde_json::json!({ "alerts": [{ "alertWithButtonRenderer": { "type": "ERROR", "text": { "simpleText": "La playlist n'existe pas." } } }] });
+        assert_eq!(super::find_alert(&err).as_deref(), Some("La playlist n'existe pas."));
+    }
+
     #[test]
     fn sous_titre_de_morceau() {
         let t = super::song_from("x", "Satisfaction", "Benny Benassi • Hypnotica • 4:47");

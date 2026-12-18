@@ -301,6 +301,7 @@ fn en(fr: &str) -> Option<&'static str> {
         "Impossible d'ouvrir la fenêtre de connexion." => "Couldn't open the sign-in window.",
         "Import impossible ({}). Ajoute tes playlists par URL." => "Import failed ({}). Add your playlists by URL.",
         "Connecte ton compte pour importer tes playlists." => "Sign in to import your playlists.",
+        "Playlist introuvable : elle a peut-être été supprimée ou rendue privée par son auteur ({})." => "Playlist not found: its owner may have deleted it or made it private ({}).",
         "ta connexion Google a expiré, reconnecte ton compte" => "your Google session has expired, sign in again",
         "{} playlist(s) importée(s)." => "{} playlist(s) imported.",
         "« {} » ajouté à « {} »." => "\"{}\" added to \"{}\".",

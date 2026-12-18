@@ -546,7 +546,19 @@ impl App {
                 Some((kind, id)) => api.resolve(kind, id)?,
                 None => url,
             };
-            yt.list(&url, 1000)
+            yt.list(&url, 1000).or_else(|e| {
+                // yt-dlp ne la trouve pas (playlist privée, format d'identifiant récent…) :
+                // on essaie l'API de YT Music avec le compte
+                let Some(id) = ytapi::playlist_id(&url) else { return Err(e) };
+                api.playlist_tracks(&id, 1000).map_err(|e2| {
+                    config::log(&format!("playlist {id} : yt-dlp « {e} », API « {e2} »"));
+                    if expired_session(&e2) {
+                        tr("ta connexion Google a expiré, reconnecte ton compte").to_string()
+                    } else {
+                        trf("Playlist introuvable : elle a peut-être été supprimée ou rendue privée par son auteur ({}).", &[&e2])
+                    }
+                })
+            })
         });
     }
 
