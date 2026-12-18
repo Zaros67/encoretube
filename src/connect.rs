@@ -120,9 +120,9 @@ fn handle(mut s: TcpStream) -> Result<Option<bool>, String> {
 /// Écrit cookies.txt ; renvoie true si l'appli n'avait pas encore de compte
 fn write(cookies: &[Cookie]) -> Result<bool, String> {
     let yt: Vec<&Cookie> = cookies.iter().filter(|c| c.domain.ends_with("youtube.com")).collect();
-    let has = |n: &str| yt.iter().any(|c| c.name == n);
-    if !(has("SAPISID") || has("__Secure-3PAPISID")) {
-        return Err("session reçue sans connexion".into());
+    let names: Vec<&str> = yt.iter().map(|c| c.name.as_str()).collect();
+    if !crate::ytdlp::names_complete(&names) {
+        return Err("session reçue incomplète (cookies principaux absents)".into());
     }
     let path = crate::config::base_dir().join("cookies.txt");
     let new = !path.exists();

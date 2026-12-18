@@ -35,10 +35,36 @@ pub enum Item {
     Playlist { title: String, url: String, subtitle: String, thumb: Option<String> },
 }
 
+/// Noms des cookies d'un fichier cookies.txt (format Netscape), domaine youtube.com
+pub fn cookie_names(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .map(|l| l.strip_prefix("#HttpOnly_").unwrap_or(l))
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() >= 7 && f[0].ends_with("youtube.com")).then(|| f[5].to_string())
+        })
+        .collect()
+}
+
+/// Session Google complète : il faut les cookies principaux (SID et SAPISID, ou leurs
+/// versions « __Secure-1P »). Les seuls cookies « 3P » ne suffisent pas : YouTube
+/// répond alors comme à un visiteur déconnecté (playlists privées « inexistantes »).
+pub fn names_complete<S: AsRef<str>>(names: &[S]) -> bool {
+    let has = |n: &str| names.iter().any(|x| x.as_ref() == n);
+    (has("SAPISID") || has("__Secure-1PAPISID")) && (has("SID") || has("__Secure-1PSID"))
+}
+
+pub fn session_complete(text: &str) -> bool {
+    names_complete(&cookie_names(text).into_iter().collect::<Vec<_>>())
+}
+
 pub struct Ytdlp {
     exe: Mutex<Option<PathBuf>>,
     deno: Mutex<Option<PathBuf>>,
     cookies: PathBuf,
+    /// Session complète ? (mémorisé selon la date de cookies.txt, pour ne pas le relire à chaque image)
+    session: Mutex<Option<(std::time::SystemTime, bool)>>,
     cache: PathBuf,
     /// Frein anti-blocage : pas de requête avant cet instant
     cooldown: Mutex<(Option<Instant>, u64)>,
@@ -53,7 +79,7 @@ impl Ytdlp {
             let _ = std::fs::remove_dir_all(&cache);
         }
         let _ = std::fs::create_dir_all(&cache);
-        Self { exe: Mutex::new(None), deno: Mutex::new(None), cookies: base.join("cookies.txt"), cache, cooldown: Mutex::new((None, 0)) }
+        Self { exe: Mutex::new(None), deno: Mutex::new(None), cookies: base.join("cookies.txt"), session: Mutex::new(None), cache, cooldown: Mutex::new((None, 0)) }
     }
 
     pub fn set_tools(&self, t: &crate::tools::Tools) {
@@ -65,8 +91,48 @@ impl Ytdlp {
         self.exe.lock().unwrap().is_some()
     }
 
+    /// Compte connecté : cookies.txt existe et contient une session Google complète.
+    /// Une session tronquée (cookies principaux perdus) compte comme déconnectée :
+    /// l'appli propose alors de se reconnecter au lieu d'échouer en silence.
     pub fn has_cookies(&self) -> bool {
-        self.cookies.exists()
+        let Ok(mtime) = std::fs::metadata(&self.cookies).and_then(|m| m.modified()) else { return false };
+        let mut cached = self.session.lock().unwrap();
+        if let Some((t, ok)) = *cached {
+            if t == mtime {
+                return ok;
+            }
+        }
+        let ok = std::fs::read_to_string(&self.cookies).map(|t| session_complete(&t)).unwrap_or(false);
+        if !ok {
+            crate::config::log("cookies.txt : session Google incomplète, reconnexion nécessaire");
+        }
+        *cached = Some((mtime, ok));
+        ok
+    }
+
+    /// Copie jetable de cookies.txt pour un appel de yt-dlp. yt-dlp réécrit le fichier
+    /// de cookies qu'on lui donne ; s'il recevait l'original, il pourrait y enregistrer
+    /// une session appauvrie et déconnecter l'appli.
+    fn cookies_copy(&self) -> Option<PathBuf> {
+        if !self.has_cookies() {
+            return None;
+        }
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = self.cookies.parent()?.join("cookies-ytdlp");
+        let _ = std::fs::create_dir_all(&dir);
+        // Ménage : copies laissées par les appels précédents
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(900));
+                if old {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let copy = dir.join(format!("{}-{n}.txt", std::process::id()));
+        std::fs::copy(&self.cookies, &copy).ok()?;
+        Some(copy)
     }
 
     /// Temps restant avant de pouvoir solliciter YouTube de nouveau
@@ -95,8 +161,10 @@ impl Ytdlp {
         if let Some(d) = self.deno.lock().unwrap().as_ref() {
             c.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
         }
-        if auth && self.cookies.exists() {
-            c.arg("--cookies").arg(&self.cookies);
+        if auth {
+            if let Some(copy) = self.cookies_copy() {
+                c.arg("--cookies").arg(copy);
+            }
         }
         Ok(c)
     }
@@ -316,6 +384,15 @@ pub fn pick_alternative(id: &str, title: &str, artist: &str, found: &[Track]) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_google() {
+        let ligne = |n: &str| format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{n}\tx\n");
+        let tronquee: String = ["__Secure-3PAPISID", "__Secure-3PSID", "PREF"].iter().map(|n| ligne(n)).collect();
+        assert!(!super::session_complete(&tronquee));
+        let complete = format!("{tronquee}{}#HttpOnly_{}", ligne("SAPISID"), ligne("SID"));
+        assert!(super::session_complete(&complete));
+    }
+
     use super::*;
     fn t(id: &str, title: &str, artist: &str) -> Track {
         Track { id: id.into(), title: title.into(), artist: artist.into(), duration: None }

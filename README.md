@@ -60,7 +60,7 @@ Presque tous les clients YouTube Music pour PC embarquent un navigateur complet 
 - **Mini-lecteur** toujours au premier plan, **zone de notification**, **progression dans la barre des tâches**
 - Démarrage avec Windows, **reprise** de la file et de la position, **sortie audio** qui suit celle de Windows
 - **Discord** : « Écoute YouTube Music » avec titre, artiste et pochette, sans rien configurer
-- Mises à jour automatiques, rapports de plantage anonymes (avec ton accord), interface **français / anglais**
+- Mises à jour automatiques, interface **français / anglais**
 
 <table>
   <tr>
@@ -204,7 +204,7 @@ EncoreTube est un projet personnel **non officiel**, sans lien avec YouTube ni G
 - Tabbed search, **artist pages**, **lyrics**, history, list filter, drag-and-drop queue
 - **Radio** from any song, **sleep timer**
 - **Media keys** and Windows media overlay, **mini player**, tray, taskbar progress, start with Windows, resume
-- **Discord Rich Presence** out of the box, auto-updates, opt-in anonymous crash reports
+- **Discord Rich Presence** out of the box, auto-updates
 - Interface in **English and French** (follows Windows, or pick it in Settings)
 
 **Install**: download `EncoreTube-Setup-x64.exe` from [Releases](../../releases) and run it (no admin rights needed), or use the portable `EncoreTube-windows-x64.zip`: unzip, run `encoretube.exe`. It fetches yt-dlp and Deno by itself, and opens the Google sign-in window on first launch.

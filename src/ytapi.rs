@@ -78,7 +78,12 @@ impl YtApi {
         match resp {
             Ok(mut r) => {
                 let text = r.body_mut().read_to_string().unwrap_or_default();
-                Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+                let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                // YouTube a répondu comme à un visiteur : la session n'est plus reconnue
+                if auth_needed && logged_out(&v) {
+                    return Err("YouTube refuse la connexion : reconnecte ton compte".into());
+                }
+                Ok(v)
             }
             Err(ureq::Error::StatusCode(401 | 403)) => Err("YouTube refuse la connexion : refais l'export de cookies.txt".into()),
             Err(e) => Err(format!("YouTube a refusé l'action : {e}")),
@@ -271,6 +276,16 @@ fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+/// `logged_in = 0` dans le suivi de la réponse : requête traitée comme déconnectée
+fn logged_out(v: &Value) -> bool {
+    v["responseContext"]["serviceTrackingParams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s["params"].as_array().into_iter().flatten())
+        .any(|p| p["key"] == "logged_in" && p["value"] == "0")
+}
+
 /// Jeton de la page suivante d'une liste (ancien et nouveau format de l'API)
 fn continuation_token(v: &Value) -> Option<String> {
     match v {
@@ -410,6 +425,9 @@ mod tests {
         assert_eq!(super::continuation_token(&v).as_deref(), Some("TOK"));
         let err = serde_json::json!({ "alerts": [{ "alertWithButtonRenderer": { "type": "ERROR", "text": { "simpleText": "La playlist n'existe pas." } } }] });
         assert_eq!(super::find_alert(&err).as_deref(), Some("La playlist n'existe pas."));
+        let anonyme = serde_json::json!({ "responseContext": { "serviceTrackingParams": [{ "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }] } });
+        assert!(super::logged_out(&anonyme));
+        assert!(!super::logged_out(&v));
     }
 
     #[test]

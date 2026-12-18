@@ -60,8 +60,6 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Langue : 0 = auto (Windows), 1 = français, 2 = anglais
     pub language: u8,
-    /// Rapports de plantage : 0 = demander, 1 = toujours envoyer, 2 = jamais
-    pub crash_reports: u8,
     /// Cache audio persistant en Mo (0 = cache temporaire, vidé à chaque lancement)
     pub cache_mb: u32,
     /// Notification Windows au changement de titre (fenêtre en arrière-plan)
@@ -110,7 +108,6 @@ impl Default for Config {
             close_to_tray_v2: false,
             minimize_to_tray: false,
             language: 0,
-            crash_reports: 0,
             cache_mb: 0,
             notify: false,
             stream_play: true,

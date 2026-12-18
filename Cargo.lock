@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "encoretube"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "discord-rich-presence",
  "eframe",

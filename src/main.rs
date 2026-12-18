@@ -7,7 +7,6 @@ mod history;
 mod i18n;
 mod config;
 mod connect;
-mod crash;
 mod login;
 mod mini;
 mod notify;
@@ -88,18 +87,7 @@ fn main() -> eframe::Result {
     std::thread::spawn(update::cleanup);
     std::panic::set_hook(Box::new(|info| {
         config::log(&format!("PLANTAGE : {info}"));
-        crash::record(info);
     }));
-    // Test du rapporteur : encoretube.exe --crash-test plante volontairement après 4 s
-    if std::env::args().any(|a| a == "--crash-test") {
-        std::thread::Builder::new()
-            .name("test".into())
-            .spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(4));
-                panic!("plantage de test (--crash-test)");
-            })
-            .ok();
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EncoreTube")
@@ -113,7 +101,6 @@ fn main() -> eframe::Result {
     let r = eframe::run_native("EncoreTube", options, Box::new(move |cc| Ok(Box::new(App::new(cc, lock)))));
     if let Err(e) = &r {
         config::log(&format!("Erreur fatale : {e}"));
-        crash::record_text(&format!("Erreur fatale : {e}"));
     }
     r
 }
@@ -251,7 +238,6 @@ enum Job {
     Search(String, usize, Result<Vec<Item>, String>),
     UpdateFound(Result<Option<update::UpdateInfo>, String>),
     UpdateInstalled(Result<(), String>),
-    CrashSent(Result<(), String>),
     Lyrics(String, Result<Option<(String, String)>, String>),
 }
 
@@ -321,10 +307,6 @@ struct App {
     update_manual: bool,
     /// Filtre de la liste affichée
     filter: String,
-    /// Rapport du dernier plantage, en attente de l'accord de l'utilisateur
-    crash_report: Option<String>,
-    crash_always: bool,
-    crash_details: bool,
     /// Écoutés récemment (accueil), relu toutes les 5 s
     recent: Vec<Track>,
     recent_at: Option<std::time::Instant>,
@@ -482,9 +464,6 @@ impl App {
             updating: false,
             update_manual: false,
             filter: String::new(),
-            crash_report: None,
-            crash_always: false,
-            crash_details: false,
             recent: Vec::new(),
             recent_at: None,
             queue_drag: None,
@@ -507,16 +486,10 @@ impl App {
                 app.create_for = app.demo.as_ref().and_then(|d| d.queue.first().cloned());
             }
             app.show_lyrics = std::env::var("YTM_LYRICS").is_ok();
-            if std::env::var("YTM_CRASH").is_ok() {
-                app.crash_report = Some("EncoreTube 1.0.0 · windows x86_64\nPanique dans « lecteur » : index out of bounds\nÀ : src/player.rs:412\n\n--- Fin du journal ---\n[1797107286] Sortie audio changée : bascule".into());
-            }
         } else if !app.yt.has_cookies() {
             app.show_welcome = true;
             // Tout premier lancement : la fenêtre Google s'ouvre d'elle-même après l'intro
             app.auto_login = !app.cfg.welcomed && !minimized;
-        }
-        if app.demo.is_none() {
-            app.take_crash_report();
         }
         app
     }
@@ -537,28 +510,32 @@ impl App {
         });
     }
 
+    /// Titres likés (playlist « LM » du compte)
+    pub fn open_liked(&mut self, ctx: &egui::Context) {
+        let api = self.api.clone();
+        self.load(ctx, tr("Titres likés"), move |yt| liked_tracks(&api, yt));
+    }
+
     fn open_playlist(&mut self, ctx: &egui::Context, name: &str, url: &str) {
         let url = url.to_string();
         let api = self.api.clone();
+        let connected = self.yt.has_cookies();
         self.load(ctx, name, move |yt| {
             // Album / artiste trouvés via l'API : on récupère d'abord leur playlist
             let url = match url.strip_prefix("ytm:").and_then(|r| r.split_once(':')) {
                 Some((kind, id)) => api.resolve(kind, id)?,
                 None => url,
             };
-            yt.list(&url, 1000).or_else(|e| {
-                // yt-dlp ne la trouve pas (playlist privée, format d'identifiant récent…) :
-                // on essaie l'API de YT Music avec le compte
-                let Some(id) = ytapi::playlist_id(&url) else { return Err(e) };
-                api.playlist_tracks(&id, 1000).map_err(|e2| {
-                    config::log(&format!("playlist {id} : yt-dlp « {e} », API « {e2} »"));
-                    if expired_session(&e2) {
-                        tr("ta connexion Google a expiré, reconnecte ton compte").to_string()
-                    } else {
-                        trf("Playlist introuvable : elle a peut-être été supprimée ou rendue privée par son auteur ({}).", &[&e2])
-                    }
-                })
-            })
+            let Some(id) = ytapi::playlist_id(&url) else { return yt.list(&url, 1000) };
+            // Compte connecté : l'API de YT Music d'abord, comme le site (playlists privées,
+            // titres likés, identifiants récents). Les mix « RD… » restent pour yt-dlp.
+            if !connected || id.starts_with("RD") {
+                return yt.list(&url, 1000).map_err(|e| playlist_error(&id, &e, None));
+            }
+            match api.playlist_tracks(&id, 1000) {
+                Ok(items) => Ok(items),
+                Err(api_err) => yt.list(&url, 1000).map_err(|e| playlist_error(&id, &e, Some(&api_err))),
+            }
         });
     }
 
@@ -668,8 +645,6 @@ impl App {
                         }
                     }
                 }
-                Job::CrashSent(Ok(())) => self.error = tr("Rapport envoyé, merci !").into(),
-                Job::CrashSent(Err(e)) => config::log(&format!("Rapport de plantage non envoyé : {e}")),
                 Job::UpdateInstalled(Err(e)) => {
                     self.updating = false;
                     self.error = trf("Mise à jour impossible : {}", &[&e]);
@@ -707,9 +682,9 @@ impl App {
         }
         // Cœurs pleins dès le départ : on récupère la liste des titres likés
         if self.yt.has_cookies() {
-            let (yt, tx) = (self.yt.clone(), self.job_tx.clone());
+            let (yt, api, tx) = (self.yt.clone(), self.api.clone(), self.job_tx.clone());
             std::thread::spawn(move || {
-                if let Ok(items) = yt.liked() {
+                if let Ok(items) = liked_tracks(&api, &yt) {
                     let ids = items.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t.id) } else { None }).collect();
                     let _ = tx.send(Job::LikedIds(ids));
                 }
@@ -800,23 +775,6 @@ impl App {
             let m = self.mini_state.clone();
             ctx.show_viewport_deferred(mini::id(), mini::Mini::builder(Arc::new(app_icon(32))), move |ui, _| m.ui(ui));
         }
-    }
-
-    /// Rapport laissé par un plantage précédent : selon le réglage, on demande, on envoie ou on jette
-    fn take_crash_report(&mut self) {
-        let Some(report) = crash::pending() else { return };
-        match self.cfg.crash_reports {
-            1 => self.send_crash(report),
-            2 => crash::discard(),
-            _ => self.crash_report = Some(report),
-        }
-    }
-
-    fn send_crash(&mut self, report: String) {
-        let tx = self.job_tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(Job::CrashSent(crash::send(&report)));
-        });
     }
 
     fn install_update(&mut self) {
@@ -1072,7 +1030,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.thumbs.begin_frame(&ctx);
         if std::mem::take(&mut self.pending_liked) {
-            self.load(&ctx, tr("Titres likés"), |yt| yt.liked());
+            self.open_liked(&ctx);
         }
         let st = match &self.demo {
             Some(d) => d.clone(),
@@ -1092,8 +1050,6 @@ impl eframe::App for App {
                 self.start_login();
             }
             self.welcome_window(&ctx);
-        } else if self.crash_report.is_some() && self.splash.is_none() {
-            self.crash_window(&ctx);
         }
         self.shortcuts(&ctx);
         self.mini_window(&ctx);
@@ -1174,4 +1130,27 @@ fn shuffle<T>(v: &mut [T]) {
 /// Erreur de YouTube indiquant une session Google refusée ou expirée
 fn expired_session(e: &str) -> bool {
     e.contains("401") || e.contains("Unauthorized") || e.contains("refuse la connexion") || e.contains("Sign in to confirm")
+}
+
+/// Message d'échec d'ouverture de playlist (le détail va dans le journal)
+fn playlist_error(id: &str, ytdlp_err: &str, api_err: Option<&str>) -> String {
+    config::log(&format!("playlist {id} : yt-dlp « {ytdlp_err} », API « {} »", api_err.unwrap_or("non essayée")));
+    if expired_session(ytdlp_err) || api_err.is_some_and(expired_session) {
+        tr("ta connexion Google a expiré, reconnecte ton compte").to_string()
+    } else if ytdlp_err.contains("does not exist") && api_err.is_none() {
+        // Sans compte, une playlist privée paraît « inexistante »
+        tr("Playlist introuvable : si elle est privée, connecte ton compte pour l'ouvrir.").to_string()
+    } else {
+        trf("Playlist introuvable : elle a peut-être été supprimée ou rendue privée par son auteur ({}).", &[api_err.unwrap_or(ytdlp_err)])
+    }
+}
+
+/// Titres likés : l'API de YT Music d'abord (comme le site), yt-dlp en secours
+fn liked_tracks(api: &ytapi::YtApi, yt: &ytdlp::Ytdlp) -> Result<Vec<Item>, String> {
+    api.playlist_tracks("LM", 2000).or_else(|api_err| {
+        yt.liked().map_err(|e| {
+            config::log(&format!("titres likés : API « {api_err} », yt-dlp « {e} »"));
+            if expired_session(&e) || expired_session(&api_err) { tr("ta connexion Google a expiré, reconnecte ton compte").to_string() } else { e }
+        })
+    })
 }

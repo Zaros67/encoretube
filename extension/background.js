@@ -19,7 +19,8 @@ async function youtubeCookies() {
 
 function loggedIn(cookies) {
   const names = new Set(cookies.map((c) => c.name));
-  return (names.has("SAPISID") || names.has("__Secure-3PAPISID")) && (names.has("SID") || names.has("__Secure-3PSID"));
+  // Cookies principaux obligatoires : les seuls cookies « 3P » ne suffisent pas à YouTube
+  return (names.has("SAPISID") || names.has("__Secure-1PAPISID")) && (names.has("SID") || names.has("__Secure-1PSID"));
 }
 
 // Renvoie { ok, reason } et mémorise le dernier état pour la fenêtre de l'extension

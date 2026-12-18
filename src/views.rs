@@ -244,7 +244,7 @@ impl App {
                     self.selected_nav.clear();
                 }
                 if k::nav_item(ui, tr("Titres likés"), Some(Icon::Heart), self.view == View::List && self.selected_nav == tr("Titres likés")).clicked() {
-                    self.load(ctx, tr("Titres likés"), |yt| yt.liked());
+                    self.open_liked(ctx);
                 }
                 if k::nav_item(ui, tr("Historique"), Some(Icon::Clock), self.view == View::List && self.selected_nav == tr("Historique")).clicked() {
                     self.open_history(ctx);
@@ -466,7 +466,7 @@ impl App {
             });
         });
         if go_liked {
-            self.load(ctx, tr("Titres likés"), |yt| yt.liked());
+            self.open_liked(ctx);
         }
         if go_history {
             self.open_history(ctx);
@@ -1549,13 +1549,6 @@ impl App {
                         }
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
-                    k::setting_row(ui, tr("Rapports de plantage"), tr("Rapport anonyme envoyé au développeur si l'appli plante."), |ui| {
-                        if let Some(i) = k::segmented(ui, &[(tr("Demander"), None), (tr("Toujours"), None), (tr("Jamais"), None)], self.cfg.crash_reports as usize) {
-                            self.cfg.crash_reports = i as u8;
-                            changed = true;
-                        }
-                    });
-                    k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
                     k::setting_row(ui, tr("Mises à jour"), tr("EncoreTube vérifie chaque jour s'il existe une nouvelle version."), |ui| {
                         if self.update.is_some() {
                             if k::button(ui, if self.updating { tr("Installation…") } else { tr("Mettre à jour") }, Some(Icon::Download), true).clicked() {
@@ -1731,7 +1724,7 @@ impl App {
             PalAction::Prev => {
                 let _ = self.tx.send(Cmd::Prev);
             }
-            PalAction::Liked => self.load(ctx, tr("Titres likés"), |yt| yt.liked()),
+            PalAction::Liked => self.open_liked(ctx),
             PalAction::History => self.open_history(ctx),
             PalAction::Home => self.view = View::Home,
             PalAction::Settings => self.view = View::Settings,
@@ -1891,74 +1884,6 @@ impl App {
     }
 
     // ------------------------------------------------------------------ Écran d'accueil
-
-    /// Proposition d'envoi du rapport laissé par le dernier plantage
-    pub fn crash_window(&mut self, ctx: &egui::Context) {
-        let Some(report) = self.crash_report.clone() else { return };
-        let mut action: Option<bool> = None;
-        egui::Modal::new(egui::Id::unique("crash"))
-            .backdrop_color(Color32::from_black_alpha(170))
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE_2)
-                    .stroke(Stroke::new(1.0, k::BORDER_STRONG))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(26))
-                    .shadow(egui::Shadow { offset: [0, 24], blur: 60, spread: 0, color: Color32::from_black_alpha(160) }),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.label(RichText::new(tr("EncoreTube s'est fermé suite à une erreur")).font(k::bold(18.0)).color(TEXT));
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(tr("Tu peux envoyer un rapport anonyme pour aider à corriger le problème. Il contient la version, le système et le message d'erreur : ni nom, ni compte, ni cookies."))
-                        .size(13.0)
-                        .color(TEXT_WEAK),
-                );
-                ui.add_space(12.0);
-                let label = if self.crash_details { tr("Masquer le rapport") } else { tr("Voir le rapport") };
-                if ui.add(egui::Label::new(RichText::new(label).size(12.5).color(k::accent())).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.crash_details = !self.crash_details;
-                }
-                if self.crash_details {
-                    ui.add_space(6.0);
-                    egui::Frame::new().fill(BG).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&report).monospace().size(11.0).color(TEXT_WEAK)).wrap());
-                        });
-                    });
-                }
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    k::toggle(ui, &mut self.crash_always);
-                    ui.label(RichText::new(tr("Toujours envoyer sans demander")).size(12.5).color(TEXT_WEAK));
-                });
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if k::button(ui, tr("Envoyer le rapport"), None, true).clicked() {
-                        action = Some(true);
-                    }
-                    if k::button(ui, tr("Ne pas envoyer"), None, false).clicked() {
-                        action = Some(false);
-                    }
-                });
-            });
-        match action {
-            Some(true) => {
-                if self.crash_always {
-                    self.cfg.crash_reports = 1;
-                    self.cfg.save();
-                }
-                self.crash_report = None;
-                self.send_crash(report);
-            }
-            Some(false) => {
-                self.crash_report = None;
-                crate::crash::discard();
-            }
-            None => {}
-        }
-    }
 
     pub fn welcome_window(&mut self, ctx: &egui::Context) {
         let status = self.tools_status.lock().unwrap().clone();

@@ -122,8 +122,8 @@ impl ApplicationHandler for LoginApp {
 /// Écrit cookies.txt (format Netscape) si la session YouTube est complète
 fn write_cookies(all: &[wry::cookie::Cookie<'static>]) -> bool {
     let yt: Vec<_> = all.iter().filter(|c| c.domain().map(|d| d.ends_with("youtube.com")).unwrap_or(false)).collect();
-    let has = |n: &str| yt.iter().any(|c| c.name() == n);
-    if !(has("SAPISID") || has("__Secure-3PAPISID")) || !(has("SID") || has("__Secure-3PSID")) {
+    let names: Vec<&str> = yt.iter().map(|c| c.name()).collect();
+    if !crate::ytdlp::names_complete(&names) {
         return false;
     }
     let far = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 365 * 86_400;
