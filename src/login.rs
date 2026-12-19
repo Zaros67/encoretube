@@ -22,6 +22,12 @@ struct LoginApp {
     done_at: Option<Instant>,
     success: bool,
     error: Option<String>,
+    /// Vérification en cours auprès de YouTube (résultat attendu sur ce canal)
+    verifying: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// Ancienne session refusée par Google : déjà effacée une fois
+    cleared: bool,
+    /// Pas de nouvelle vérification avant cet instant
+    next_verify: Instant,
 }
 
 /// Lance la fenêtre ; renvoie true si cookies.txt a été écrit
@@ -41,6 +47,9 @@ pub fn run(icon: Vec<u8>) -> bool {
         done_at: None,
         success: false,
         error: None,
+        verifying: None,
+        cleared: false,
+        next_verify: Instant::now(),
     };
     ICON.with(|i| *i.borrow_mut() = icon);
     let _ = event_loop.run_app(&mut app);
@@ -103,14 +112,54 @@ impl ApplicationHandler for LoginApp {
             if t.elapsed() > Duration::from_millis(1600) {
                 el.exit();
             }
-        } else if self.last_check.elapsed() > Duration::from_millis(800) {
-            self.last_check = Instant::now();
-            if let Some(wv) = &self.webview {
-                if let Ok(cookies) = wv.cookies() {
-                    if write_cookies(&cookies) {
+        } else if let Some(rx) = &self.verifying {
+            // Erreur réseau (pas un refus de YouTube) : on n'empêche pas la connexion
+            let r = rx.try_recv().map(|r| r.or_else(|e| if e.contains("refuse") { Err(e) } else { Ok(()) }));
+            match r {
+                Ok(Ok(())) => {
+                    self.verifying = None;
+                    let dir = crate::config::base_dir();
+                    if std::fs::rename(dir.join("cookies.check.txt"), dir.join("cookies.txt")).is_ok() {
                         self.success = true;
                         self.done_at = Some(Instant::now());
-                        let _ = wv.load_html(DONE_HTML);
+                        if let Some(wv) = &self.webview {
+                            let _ = wv.load_html(DONE_HTML);
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.verifying = None;
+                    let _ = std::fs::remove_file(crate::config::base_dir().join("cookies.check.txt"));
+                    crate::config::log(&format!("Connexion : session refusée par YouTube ({e})"));
+                    // Vieille session gardée par la fenêtre : on l'efface pour une vraie connexion
+                    if !self.cleared {
+                        self.cleared = true;
+                        if let Some(wv) = &self.webview {
+                            let _ = wv.clear_all_browsing_data();
+                            let _ = wv.load_url(LOGIN_URL);
+                        }
+                    }
+                    self.next_verify = Instant::now() + Duration::from_secs(5);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.verifying = None,
+            }
+        } else if self.last_check.elapsed() > Duration::from_millis(800) && Instant::now() >= self.next_verify {
+            self.last_check = Instant::now();
+            if let Some(wv) = &self.webview {
+                // Seulement une fois la connexion terminée (retour sur YouTube Music),
+                // pour ne rien vérifier au milieu de la page Google
+                let on_ytm = wv.url().map(|u| u.starts_with("https://music.youtube.com")).unwrap_or(false);
+                if on_ytm {
+                    if let Ok(cookies) = wv.cookies() {
+                        let check = crate::config::base_dir().join("cookies.check.txt");
+                        if write_cookies(&cookies, &check) {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::ytapi::YtApi::new(check).check_session());
+                            });
+                            self.verifying = Some(rx);
+                        }
                     }
                 }
             }
@@ -119,8 +168,8 @@ impl ApplicationHandler for LoginApp {
     }
 }
 
-/// Écrit cookies.txt (format Netscape) si la session YouTube est complète
-fn write_cookies(all: &[wry::cookie::Cookie<'static>]) -> bool {
+/// Écrit `path` (cookies.txt, format Netscape) si la session YouTube est complète
+fn write_cookies(all: &[wry::cookie::Cookie<'static>], path: &std::path::Path) -> bool {
     let yt: Vec<_> = all.iter().filter(|c| c.domain().map(|d| d.ends_with("youtube.com")).unwrap_or(false)).collect();
     let names: Vec<&str> = yt.iter().map(|c| c.name()).collect();
     if !crate::ytdlp::names_complete(&names) {
@@ -141,5 +190,5 @@ fn write_cookies(all: &[wry::cookie::Cookie<'static>]) -> bool {
             c.value()
         ));
     }
-    std::fs::write(crate::config::base_dir().join("cookies.txt"), out).is_ok()
+    std::fs::write(path, out).is_ok()
 }

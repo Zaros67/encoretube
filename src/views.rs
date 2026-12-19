@@ -1442,8 +1442,12 @@ impl App {
                     let desc = if connected { tr("Bibliothèque, likes, playlists et audio Premium actifs.") } else { tr("Sans compte : recherche et écoute uniquement.") };
                     k::setting_row(ui, if connected { tr("Connecté") } else { tr("Non connecté") }, desc, |ui| {
                         let label = if self.login_running { tr("Connexion…") } else if connected { tr("Reconnecter") } else { tr("Se connecter avec Google") };
+                        // De droite à gauche : « Reconnecter » au bord, « Se déconnecter » à côté
                         if k::button(ui, label, None, !connected).clicked() {
                             self.start_login();
+                        }
+                        if connected && !self.login_running && k::button(ui, tr("Se déconnecter"), None, false).clicked() {
+                            self.logout();
                         }
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());

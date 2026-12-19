@@ -112,7 +112,8 @@ impl Ytdlp {
 
     /// Copie jetable de cookies.txt pour un appel de yt-dlp. yt-dlp réécrit le fichier
     /// de cookies qu'on lui donne ; s'il recevait l'original, il pourrait y enregistrer
-    /// une session appauvrie et déconnecter l'appli.
+    /// une session appauvrie et déconnecter l'appli. Après l'appel, seuls les cookies
+    /// renouvelés sont repris dans l'original (`cookies::merge_from_copy`).
     fn cookies_copy(&self) -> Option<PathBuf> {
         if !self.has_cookies() {
             return None;
@@ -170,7 +171,15 @@ impl Ytdlp {
     }
 
     fn run(&self, mut c: Command) -> Result<String, String> {
-        let out = c.output().map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
+        // Copie de cookies.txt donnée à yt-dlp (voir `cookies_copy`)
+        let copy = c.get_args().skip_while(|a| *a != "--cookies").nth(1).map(PathBuf::from);
+        let out = c.output();
+        if let Some(copy) = copy {
+            // Cookies renouvelés par Google pendant l'appel : repris dans l'original
+            crate::cookies::merge_from_copy(&self.cookies, &copy);
+            let _ = std::fs::remove_file(&copy);
+        }
+        let out = out.map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erreur inconnue");

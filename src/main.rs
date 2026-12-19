@@ -6,6 +6,7 @@ mod fx;
 mod history;
 mod i18n;
 mod config;
+mod cookies;
 mod connect;
 mod login;
 mod mini;
@@ -719,6 +720,21 @@ impl App {
                 return;
             }
         });
+    }
+
+    /// Déconnexion : efface cookies.txt et la session gardée par la fenêtre de connexion,
+    /// pour que la prochaine connexion reparte d'une vraie page Google
+    pub fn logout(&mut self) {
+        if self.login_running {
+            return;
+        }
+        let dir = config::base_dir();
+        let _ = std::fs::remove_file(dir.join("cookies.txt"));
+        let _ = std::fs::remove_dir_all(dir.join("webview"));
+        let _ = std::fs::remove_dir_all(dir.join("cookies-ytdlp"));
+        self.liked.clear();
+        config::log("Compte déconnecté par l'utilisateur");
+        self.error = tr("Compte déconnecté.").into();
     }
 
     /// Ferme la fenêtre de connexion si elle est ouverte (« Plus tard »)

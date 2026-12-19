@@ -77,6 +77,11 @@ impl YtApi {
         let resp = req.send(body.to_string());
         match resp {
             Ok(mut r) => {
+                // Cookies de session renouvelés par Google : on les garde, comme un navigateur
+                if auth_needed {
+                    let updates: Vec<_> = r.headers().get_all("set-cookie").iter().filter_map(|h| h.to_str().ok()).filter_map(crate::cookies::parse_set_cookie).collect();
+                    crate::cookies::merge(&self.cookies, &updates);
+                }
                 let text = r.body_mut().read_to_string().unwrap_or_default();
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 // YouTube a répondu comme à un visiteur : la session n'est plus reconnue
@@ -121,6 +126,11 @@ impl YtApi {
 }
 
 impl YtApi {
+    /// Vérifie que YouTube accepte la session de ce cookies.txt (Err si elle est refusée)
+    pub fn check_session(&self) -> Result<(), String> {
+        self.post("browse", json!({ "browseId": "FEmusic_liked_playlists" })).map(|_| ())
+    }
+
     /// Playlists de la bibliothèque (titre, URL), via la page « Playlists » de YT Music
     pub fn library_playlists(&self) -> Result<Vec<(String, String)>, String> {
         let r = self.post("browse", json!({ "browseId": "FEmusic_liked_playlists" }))?;
