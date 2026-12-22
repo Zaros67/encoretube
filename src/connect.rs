@@ -64,7 +64,7 @@ pub fn listen(on_received: impl Fn(bool) + Send + 'static) {
             match handle(s) {
                 Ok(Some(new)) => on_received(new),
                 Ok(None) => {}
-                Err(e) => crate::config::log(&format!("Extension : {e}")),
+                Err(e) => crate::config::log(&format!("Connexion échouée (extension) : {e}")),
             }
         }
     });
@@ -111,7 +111,7 @@ fn handle(mut s: TcpStream) -> Result<Option<bool>, String> {
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|e| e.to_string())?;
-    let p: Payload = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let p: Payload = serde_json::from_slice(&body).map_err(|_| "données illisibles".to_string())?; // sans le détail : il peut citer une valeur
     let new = write(&p.cookies)?;
     respond(&mut s, "200 OK", &origin);
     Ok(Some(new))
@@ -125,9 +125,11 @@ fn write(cookies: &[Cookie]) -> Result<bool, String> {
         return Err("session reçue incomplète (cookies principaux absents)".into());
     }
     let path = crate::config::base_dir().join("cookies.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
     let new = !path.exists();
     let far = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 365 * 86_400;
-    let mut out = String::from("# Netscape HTTP Cookie File\n# Écrit par EncoreTube (extension EncoreTube Connect)\n\n");
+    const HEADER: &str = "# Netscape HTTP Cookie File\n# Écrit par EncoreTube (extension EncoreTube Connect)\n\n";
+    let mut out = String::from(HEADER);
     for c in yt {
         let domain = if c.domain.starts_with('.') { c.domain.clone() } else { format!(".{}", c.domain) };
         let prefix = if c.http_only { "#HttpOnly_" } else { "" };
@@ -141,5 +143,9 @@ fn write(cookies: &[Cookie]) -> Result<bool, String> {
         ));
     }
     std::fs::write(&path, out).map_err(|e| e.to_string())?;
+    // L'extension renvoie la session à chaque renouvellement : une ligne seulement à la première
+    if !old.starts_with(HEADER) {
+        crate::config::log("Connexion réussie (extension)");
+    }
     Ok(new)
 }

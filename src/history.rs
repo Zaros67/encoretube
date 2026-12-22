@@ -23,6 +23,6 @@ pub fn add(track: &Track) {
     list.insert(0, track.clone());
     list.truncate(MAX);
     if let Ok(s) = serde_json::to_string(&list) {
-        let _ = std::fs::write(path(), s);
+        crate::config::write_atomic(&path(), &s);
     }
 }

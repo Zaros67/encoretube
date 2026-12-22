@@ -87,12 +87,22 @@ pub fn merge(path: &Path, updates: &[Update]) {
     }
 }
 
-/// Reprend dans cookies.txt les cookies que yt-dlp a renouvelés dans sa copie
-pub fn merge_from_copy(path: &Path, copy: &Path) {
+/// Reprend dans cookies.txt les cookies que yt-dlp a renouvelés dans sa copie (`before` :
+/// la copie avant l'appel)
+pub fn merge_from_copy(path: &Path, copy: &Path, before: &str) {
     let (Ok(master), Ok(copy)) = (std::fs::read_to_string(path), std::fs::read_to_string(copy)) else { return };
-    let old = values(&master);
-    let updates: Vec<Update> = values(&copy).into_iter().filter(|(n, v)| old.get(n) != Some(v)).map(|(n, v)| (n, v, None)).collect();
-    merge(path, &updates);
+    merge(path, &renewed(&master, before, &copy));
+}
+
+/// Cookies changés par yt-dlp, sauf ceux que cookies.txt a renouvelés entre-temps : la
+/// copie, plus ancienne, écraserait une session toute neuve
+fn renewed(master: &str, before: &str, copy: &str) -> Vec<Update> {
+    let (master, before) = (values(master), values(before));
+    values(copy)
+        .into_iter()
+        .filter(|(n, v)| before.get(n) != Some(v) && master.get(n) == before.get(n))
+        .map(|(n, v)| (n, v, None))
+        .collect()
 }
 
 /// En-tête Set-Cookie → cookie renouvelé. Les suppressions sont ignorées, comme les
@@ -142,6 +152,16 @@ mod tests {
         assert!(out.contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\t__Secure-1PSIDTS\tts2"));
         // Rien de neuf : pas de réécriture
         assert!(apply(&out, &u[..1]).is_none());
+    }
+
+    #[test]
+    fn copie_yt_dlp_perimee() {
+        let copy = FILE.replace("ts1", "ts2");
+        assert_eq!(renewed(FILE, FILE, &copy), vec![("__Secure-1PSIDTS".to_string(), "ts2".to_string(), None)]);
+        // Session renouvelée pendant l'appel : ni l'ancienne copie ni son renouvellement ne l'écrasent
+        let master = FILE.replace("ts1", "neuf");
+        assert!(renewed(&master, FILE, FILE).is_empty());
+        assert!(renewed(&master, FILE, &copy).is_empty());
     }
 
     #[test]

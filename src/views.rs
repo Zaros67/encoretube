@@ -6,7 +6,7 @@ use crate::config::{self, ColorMode, EndMode, SavedPlaylist};
 use crate::player::{Cmd, Shared};
 use crate::ui_kit::{self as k, Icon, BG, BORDER, HOVER, SELECTED, SURFACE, SURFACE_2, TEXT, TEXT_2, TEXT_FAINT, TEXT_WEAK};
 use crate::ytdlp::{Item, Track};
-use crate::{connect, screens, App, View, REPO_URL, VERSION};
+use crate::{connect, screens, App, Source, View, REPO_URL, VERSION};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,9 @@ pub struct Toast {
     pub at: Instant,
 }
 
+/// Sous cette largeur, les lignes de la liste passent en version compacte
+const NARROW_ROWS: f32 = 400.0;
+
 /// Onglets de recherche : libellé, section YouTube Music
 pub const SEARCH_TABS: [(&str, &str); 5] = [
     ("Titres", "songs"),
@@ -33,6 +36,7 @@ pub const SEARCH_TABS: [(&str, &str); 5] = [
 ];
 
 /// Recherche en cours : requête, onglet affiché, résultats déjà chargés par onglet
+#[derive(Clone)]
 pub struct SearchState {
     pub query: String,
     pub tab: usize,
@@ -405,7 +409,8 @@ impl App {
                 // Raccourcis
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                    let w = ((ui.available_width() - 20.0) / 3.0).clamp(180.0, 300.0);
+                    let cols = ((ui.available_width() + 10.0) / 204.0).floor().clamp(1.0, 3.0);
+                    let w = (ui.available_width() - (cols - 1.0) * 10.0) / cols;
                     go_liked = quick_card(ui, w, Icon::Heart, tr("Titres likés"), tr("Toute ta bibliothèque"), k::PINK).clicked();
                     go_history = quick_card(ui, w, Icon::Clock, tr("Historique"), tr("Tes 50 derniers titres"), k::VIOLET).clicked();
                     find = quick_card(ui, w, Icon::Search, tr("Rechercher"), tr("Titres, artistes, albums"), k::CYAN).clicked();
@@ -449,18 +454,26 @@ impl App {
                 // Raccourcis clavier, discrets
                 ui.add_space(30.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing = egui::vec2(18.0, 8.0);
                     for (keys, what) in [
                         (&["Ctrl", "K"][..], tr("Rechercher")),
                         (&[tr("Espace")][..], tr("Lecture / pause")),
                         (&["Ctrl", "→"][..], tr("Titre suivant")),
+                        (&["← →"][..], tr("Reculer / avancer de 5 s")),
                         (&["Ctrl", "↑ ↓"][..], tr("Volume")),
+                        (&["L"][..], tr("J'aime")),
+                        (&["M"][..], tr("Mini-lecteur")),
                     ] {
-                        for key in keys {
-                            k::kbd(ui, key);
-                        }
-                        ui.label(RichText::new(what).size(12.0).color(TEXT_FAINT));
-                        ui.add_space(14.0);
+                        // Largeur mesurée d'avance : touches et libellé passent à la ligne ensemble
+                        let text = k::truncated(ui, what, k::regular(12.0), TEXT_FAINT, f32::INFINITY);
+                        let keys_w: f32 = keys.iter().map(|t| k::truncated(ui, t, k::regular(11.0), TEXT_WEAK, f32::INFINITY).size().x + 14.0).sum();
+                        ui.allocate_ui_with_layout(egui::vec2(keys_w + text.size().x, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for key in keys {
+                                k::kbd(ui, key);
+                            }
+                            ui.label(text);
+                        });
                     }
                 });
             });
@@ -486,12 +499,18 @@ impl App {
     fn now_playing_card(&mut self, ui: &mut egui::Ui, t: &Track, st: &Shared) {
         let art = self.thumbs.thumb(&t.id);
         let color = art.as_ref().map(|a| a.color).filter(|_| k::theme().colorful).unwrap_or_else(k::accent);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 128.0), Sense::hover());
+        // Carte étroite : pochette et bouton réduits, le titre garde sa place
+        let (side, gap, right, btn_d, ys) = if ui.available_width() < 400.0 {
+            (64.0, 14.0, 70.0, 40.0, [20.0, 30.0, 56.0, 80.0])
+        } else {
+            (96.0, 20.0, 90.0, 48.0, [30.0, 42.0, 72.0, 102.0])
+        };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), side + 32.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, 14.0, k::panel_fill());
         horizontal_gradient(p, rect, color.gamma_multiply(0.42), Color32::TRANSPARENT, 14);
         p.rect_stroke(rect, 14.0, Stroke::new(1.0, color.gamma_multiply(0.35)), egui::StrokeKind::Inside);
-        let cover = Rect::from_min_size(rect.min + egui::vec2(16.0, 16.0), egui::vec2(96.0, 96.0));
+        let cover = Rect::from_min_size(rect.min + egui::vec2(16.0, 16.0), egui::vec2(side, side));
         match &art {
             Some(a) => {
                 egui::Image::new(&a.tex).corner_radius(10.0).paint_at(ui, cover);
@@ -501,28 +520,28 @@ impl App {
                 k::paint_icon_at(p, cover.shrink(34.0), Icon::Bars, TEXT_FAINT);
             }
         }
-        let x = cover.right() + 20.0;
-        let text_w = rect.right() - x - 90.0;
+        let x = cover.right() + gap;
+        let text_w = rect.right() - x - right;
         let label = if st.paused { tr("EN PAUSE") } else { tr("EN COURS") };
         let p = ui.painter();
-        p.text(egui::pos2(x, rect.top() + 30.0), egui::Align2::LEFT_CENTER, label, k::bold(11.0), color);
+        p.text(egui::pos2(x, rect.top() + ys[0]), egui::Align2::LEFT_CENTER, label, k::bold(11.0), color);
         let g = k::truncated(ui, &t.title, k::bold(20.0), TEXT, text_w);
-        ui.painter().galley(egui::pos2(x, rect.top() + 42.0), g, TEXT);
+        ui.painter().galley(egui::pos2(x, rect.top() + ys[1]), g, TEXT);
         let g = k::truncated(ui, &t.artist, k::regular(13.5), TEXT_2, text_w);
-        ui.painter().galley(egui::pos2(x, rect.top() + 72.0), g, TEXT_2);
+        ui.painter().galley(egui::pos2(x, rect.top() + ys[2]), g, TEXT_2);
         // Progression
         if st.dur > 0.0 {
-            let bar = Rect::from_min_size(egui::pos2(x, rect.bottom() - 26.0), egui::vec2(text_w.min(420.0), 3.0));
+            let bar = Rect::from_min_size(egui::pos2(x, rect.top() + ys[3]), egui::vec2(text_w.min(420.0), 3.0));
             let p = ui.painter();
             p.rect_filled(bar, 2.0, Color32::from_white_alpha(28));
             let frac = (st.pos / st.dur).clamp(0.0, 1.0) as f32;
             p.rect_filled(Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, 3.0)), 2.0, color);
         }
-        let btn = Rect::from_center_size(egui::pos2(rect.right() - 50.0, rect.center().y), egui::vec2(48.0, 48.0));
+        let btn = Rect::from_center_size(egui::pos2(rect.right() - right + 16.0 + btn_d / 2.0, rect.center().y), egui::vec2(btn_d, btn_d));
         let b = ui.interact(btn, resp.id.with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let p = ui.painter();
-        p.circle_filled(btn.center(), 24.0, if b.hovered() { Color32::from_rgb(225, 226, 230) } else { TEXT });
-        let inner = btn.shrink(15.5);
+        p.circle_filled(btn.center(), btn_d / 2.0, if b.hovered() { Color32::from_rgb(225, 226, 230) } else { TEXT });
+        let inner = btn.shrink(btn_d * 0.323);
         let inner = if st.paused { inner.translate(egui::vec2(1.5, 0.0)) } else { inner };
         k::paint_icon_at(p, inner, if st.paused { Icon::Play } else { Icon::Pause }, Color32::from_rgb(10, 10, 12));
         if b.clicked() {
@@ -562,7 +581,25 @@ impl App {
     // ------------------------------------------------------------------ Liste de titres
 
     fn open_history(&mut self, ctx: &egui::Context) {
-        self.load(ctx, tr("Historique"), |_| Ok(crate::history::load().into_iter().map(Item::Track).collect()));
+        self.load(ctx, tr("Historique"), Source::History);
+    }
+
+    /// Champ « Filtrer » affiché : inutile pour les petites listes, sauf s'il est déjà rempli
+    fn filter_visible(&self) -> bool {
+        self.view == View::List && (self.results.len() > 8 || !self.filter.is_empty())
+    }
+
+    fn filter_field(&mut self, ui: &mut egui::Ui, width: f32) {
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .id(egui::Id::unique("list-filter"))
+                .hint_text(tr("Filtrer…"))
+                .desired_width(width)
+                .margin(egui::vec2(8.0, 5.0)),
+        );
+        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.filter.clear();
+        }
     }
 
     fn list_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, playing: Option<&Track>) {
@@ -584,12 +621,20 @@ impl App {
             visible.iter().filter_map(|&i| if let Item::Track(t) = &self.results[i] { Some(t.clone()) } else { None }).collect()
         };
         let searching = self.search.is_some();
-        // En-tête (plus haut en recherche : il porte les onglets)
-        let header_h = if searching { 104.0 } else { 64.0 };
-        let header = Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), header_h));
+        // En-tête : onglets en recherche, et filtre sur sa propre ligne quand la place manque
+        let full = ui.max_rect();
+        let small = full.width() < 480.0;
+        let margin = if small { 16.0 } else { 28.0 };
+        let filter_row = full.width() < 640.0 && self.filter_visible();
+        let header_h = 64.0 + if searching { 40.0 } else { 0.0 } + if filter_row { 40.0 } else { 0.0 };
+        let header = Rect::from_min_size(full.min, egui::vec2(full.width(), header_h));
         let title_rect = Rect::from_min_size(header.min, egui::vec2(header.width(), 64.0));
+        // Actions qui changent la liste : faites après le dessin (les index calculés plus haut restent valables)
+        let mut new_tab = None;
+        let mut go_back = false;
+        let mut retry = false;
         if let Some(sel) = self.search.as_ref().map(|s| s.tab) {
-            let tabs_rect = Rect::from_min_max(egui::pos2(header.left() + 28.0, title_rect.bottom() - 4.0), egui::pos2(header.right() - 28.0, header.bottom() - 8.0));
+            let tabs_rect = Rect::from_min_size(egui::pos2(header.left() + margin, title_rect.bottom() - 4.0), egui::vec2(header.width() - 2.0 * margin, 36.0));
             let mut clicked = None;
             ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
                 ui.horizontal_centered(|ui| {
@@ -597,68 +642,88 @@ impl App {
                     clicked = k::segmented(ui, &opts, sel);
                 });
             });
-            if let Some(i) = clicked {
-                if i != sel {
-                    self.show_search_tab(ctx, i);
-                }
-            }
+            new_tab = clicked.filter(|i| *i != sel);
         }
-        ui.scope_builder(egui::UiBuilder::new().max_rect(title_rect.shrink2(egui::vec2(28.0, 0.0))), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(&self.results_title).font(k::bold(20.0)).color(TEXT));
-                if !tracks.is_empty() {
-                    ui.label(RichText::new(trf("{} titres", &[&tracks.len().to_string()])).size(12.5).color(TEXT_WEAK));
-                }
-                if self.busy {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !shown.is_empty() {
-                        if k::button(ui, tr("Tout lire"), Some(Icon::Play), true).clicked() {
-                            let _ = self.tx.send(Cmd::PlayList(shown.clone(), 0));
-                        }
-                        if k::button(ui, tr("Aléatoire"), Some(Icon::Shuffle), false).clicked() {
-                            let mut t = shown.clone();
-                            crate::shuffle(&mut t);
-                            let _ = self.tx.send(Cmd::PlayList(t, 0));
-                            let _ = self.tx.send(Cmd::SetShuffled(true));
-                        }
+        if filter_row {
+            let r = Rect::from_min_size(egui::pos2(header.left() + margin, header.bottom() - 42.0), egui::vec2(header.width() - 2.0 * margin, 34.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                ui.horizontal_centered(|ui| self.filter_field(ui, r.width()));
+            });
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(title_rect.shrink2(egui::vec2(margin, 0.0))), |ui| {
+            // Boutons d'abord (à droite) : le titre prend la place qui reste
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !shown.is_empty() {
+                    let label = |l| if small { "" } else { l };
+                    let mut play = k::button(ui, label(tr("Tout lire")), Some(Icon::Play), true);
+                    let mut mix = k::button(ui, label(tr("Aléatoire")), Some(Icon::Shuffle), false);
+                    if small {
+                        play = play.on_hover_text(tr("Tout lire"));
+                        mix = mix.on_hover_text(tr("Aléatoire"));
                     }
-                    // Filtre (inutile pour les petites listes)
-                    if self.results.len() > 8 {
-                        ui.add_space(6.0);
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut self.filter)
-                                .hint_text(tr("Filtrer…"))
-                                .desired_width(160.0)
-                                .margin(egui::vec2(8.0, 5.0)),
-                        );
-                        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.filter.clear();
-                        }
+                    if play.clicked() {
+                        let _ = self.tx.send(Cmd::PlayList(shown.clone(), 0));
+                    }
+                    if mix.clicked() {
+                        let mut t = shown.clone();
+                        crate::shuffle(&mut t);
+                        let _ = self.tx.send(Cmd::PlayList(t, 0));
+                        let _ = self.tx.send(Cmd::SetShuffled(true));
+                    }
+                }
+                if self.filter_visible() && !filter_row {
+                    ui.add_space(6.0);
+                    self.filter_field(ui, 160.0);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if self.back.is_some() {
+                        go_back = k::icon_button(ui, Icon::Back, 28.0, TEXT_WEAK).on_hover_text(format!("{} (Alt ←)", tr("Retour"))).clicked();
+                    }
+                    let busy = self.busy || self.importing;
+                    let count = (!tracks.is_empty()).then(|| k::truncated(ui, &trf("{} titres", &[&tracks.len().to_string()]), k::regular(12.5), TEXT_WEAK, f32::INFINITY));
+                    let reserved = count.as_ref().map_or(0.0, |g| g.size().x + 8.0) + if busy { 28.0 } else { 0.0 };
+                    let title = k::truncated(ui, &self.results_title, k::bold(if small { 17.0 } else { 20.0 }), TEXT, ui.available_width() - reserved);
+                    let cut = title.elided;
+                    let r = ui.label(title);
+                    if cut {
+                        r.on_hover_text(&self.results_title);
+                    }
+                    if let Some(g) = count {
+                        ui.label(g);
+                    }
+                    if busy {
+                        ui.spinner();
                     }
                 });
             });
         });
         k::hline(ui, header.bottom(), header.left(), header.right());
 
-        let body = Rect::from_min_max(egui::pos2(header.left(), header.bottom() + 1.0), ui.max_rect().max);
+        let body = Rect::from_min_max(egui::pos2(header.left(), header.bottom() + 1.0), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(16.0, 0.0))), |ui| {
             if self.results.is_empty() {
                 ui.add_space(60.0);
                 ui.vertical_centered(|ui| {
-                    let msg = if self.busy { tr("Chargement…") } else { tr("Rien à afficher ici.") };
+                    let failed = self.load_error && !self.busy;
+                    let msg = if self.busy { tr("Chargement…") } else if failed { tr("Chargement impossible") } else { tr("Rien à afficher ici.") };
                     ui.label(RichText::new(msg).size(14.0).color(TEXT_WEAK));
+                    if failed {
+                        ui.add_space(8.0);
+                        retry = k::button(ui, tr("Réessayer"), None, false).clicked();
+                    }
                 });
                 return;
             }
             // Ligne des colonnes
             ui.add_space(8.0);
             let (cols, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
+            let narrow = cols.width() < NARROW_ROWS;
             let p = ui.painter();
-            p.text(egui::pos2(cols.left() + 22.0, cols.center().y), egui::Align2::CENTER_CENTER, "#", k::regular(11.0), TEXT_FAINT);
-            p.text(egui::pos2(cols.left() + 92.0, cols.center().y), egui::Align2::LEFT_CENTER, tr("TITRE"), k::bold(10.5), TEXT_FAINT);
-            p.text(egui::pos2(cols.right() - 96.0, cols.center().y), egui::Align2::RIGHT_CENTER, tr("DURÉE"), k::bold(10.5), TEXT_FAINT);
+            if !narrow {
+                p.text(egui::pos2(cols.left() + 22.0, cols.center().y), egui::Align2::CENTER_CENTER, "#", k::regular(11.0), TEXT_WEAK);
+            }
+            p.text(egui::pos2(cols.left() + if narrow { 54.0 } else { 92.0 }, cols.center().y), egui::Align2::LEFT_CENTER, tr("TITRE"), k::bold(10.5), TEXT_WEAK);
+            p.text(egui::pos2(cols.right() - if narrow { 40.0 } else { 96.0 }, cols.center().y), egui::Align2::RIGHT_CENTER, tr("DURÉE"), k::bold(10.5), TEXT_WEAK);
             ui.add_space(2.0);
             if visible.is_empty() {
                 ui.add_space(40.0);
@@ -669,6 +734,13 @@ impl App {
             }
             self.track_rows(ui, ctx, &tracks, &visible, playing);
         });
+        if go_back {
+            self.go_back(ctx);
+        } else if let Some(i) = new_tab {
+            self.show_search_tab(ctx, i);
+        } else if retry {
+            self.reload(ctx);
+        }
     }
 
     fn track_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tracks: &[Track], visible: &[usize], playing: Option<&Track>) {
@@ -683,16 +755,29 @@ impl App {
         let playing_id = playing.map(|t| t.id.as_str());
         let paused = self.shared.lock().unwrap().paused;
         let row_h = 48.0;
+        // Liste étroite : ni numéro, ni tempo, ni bouton « file » (il reste dans le clic droit)
+        let narrow = ui.available_width() < NARROW_ROWS;
+        let show_bpm = ui.available_width() >= 480.0;
+        let thumb_x = if narrow { 8.0 } else { 44.0 };
         let mut open: Option<(String, String)> = None;
         let mut like: Option<Track> = None;
         let mut artist_req: Option<String> = None;
         let mut add_req: Option<(Track, Option<SavedPlaylist>)> = None;
+        let mut queued = false;
         let bpm = self.bpm.clone();
+        // Chaque liste (et onglet de recherche) garde sa position de défilement
+        let scroll_id = (self.selected_nav.clone(), self.search.as_ref().map(|s| s.tab));
         let (results, tx, thumbs, liked, playlists) = (&self.results, &self.tx, &mut self.thumbs, &self.liked, &self.cfg.playlists);
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, visible.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show_rows(ui, row_h, visible.len(), |ui, range| {
             for ri in range.map(|k| visible[k]) {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click());
+                // Identité = le titre, pas la position : un menu ou un clic ne peut pas passer à un autre titre
+                let key = match &results[ri] {
+                    Item::Track(t) => &t.id,
+                    Item::Playlist { url, .. } => url,
+                };
+                let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), row_h));
+                let resp = ui.interact(rect, ui.scope_id().with(("row", ri, key)), Sense::click());
                 let hovered = resp.hovered();
                 match &results[ri] {
                     Item::Track(t) => {
@@ -706,16 +791,18 @@ impl App {
                         let cy = rect.center().y;
                         // Numéro, ou égaliseur pour le titre en cours
                         let num = Rect::from_center_size(egui::pos2(rect.left() + 22.0, cy), egui::vec2(12.0, 12.0));
-                        if cur && !paused {
+                        if narrow {
+                            // pas de colonne numéro : la couleur du titre suffit
+                        } else if cur && !paused {
                             k::paint_icon_at(&p, num, Icon::Bars, k::accent());
                             ctx.request_repaint_after(Duration::from_millis(70));
                         } else if hovered {
                             k::paint_icon_at(&p, num.shrink(1.0), Icon::Play, TEXT);
                         } else {
-                            p.text(num.center(), egui::Align2::CENTER_CENTER, format!("{}", track_idx[ri] + 1), k::regular(12.0), if cur { k::accent() } else { TEXT_FAINT });
+                            p.text(num.center(), egui::Align2::CENTER_CENTER, format!("{}", track_idx[ri] + 1), k::regular(12.0), if cur { k::accent() } else { TEXT_WEAK });
                         }
                         // Vignette
-                        let th = Rect::from_min_size(egui::pos2(rect.left() + 44.0, cy - 17.0), egui::vec2(34.0, 34.0));
+                        let th = Rect::from_min_size(egui::pos2(rect.left() + thumb_x, cy - 17.0), egui::vec2(34.0, 34.0));
                         match thumbs.thumb(&t.id) {
                             Some(a) => {
                                 egui::Image::new(&a.tex).corner_radius(4.0).paint_at(ui, th);
@@ -726,13 +813,13 @@ impl App {
                         }
                         // Titre + artiste
                         let tx0 = th.right() + 12.0;
-                        let text_w = rect.right() - 150.0 - tx0;
+                        let text_w = rect.right() - if narrow { 84.0 } else if show_bpm { 180.0 } else { 146.0 } - tx0;
                         let g1 = k::truncated(ui, &t.title, k::regular(13.0), if cur { k::accent() } else { TEXT }, text_w);
                         let g2 = k::truncated(ui, &t.artist, k::regular(12.0), TEXT_WEAK, text_w);
                         p.galley(egui::pos2(tx0, cy - 16.0), g1, TEXT);
                         // Artiste cliquable : ouvre sa page
                         let ar_rect = Rect::from_min_size(egui::pos2(tx0, cy + 1.0), g2.size());
-                        let arr = ui.interact(ar_rect, ui.scope_id().with(("artist", ri)), Sense::click());
+                        let arr = ui.interact(ar_rect, ui.scope_id().with(("artist", ri, key)), Sense::click());
                         let ac = if arr.hovered() { TEXT } else { TEXT_WEAK };
                         if arr.hovered() {
                             p.hline(ar_rect.x_range(), ar_rect.bottom(), Stroke::new(1.0, TEXT_WEAK));
@@ -744,18 +831,18 @@ impl App {
                         }
                         // Durée
                         if let Some(d) = t.duration {
-                            p.text(egui::pos2(rect.right() - 96.0, cy), egui::Align2::RIGHT_CENTER, crate::fmt_time(d), k::regular(12.0), TEXT_WEAK);
+                            p.text(egui::pos2(rect.right() - if narrow { 40.0 } else { 96.0 }, cy), egui::Align2::RIGHT_CENTER, crate::fmt_time(d), k::regular(12.0), TEXT_WEAK);
                         }
                         // Tempo, une fois le titre analysé
-                        if let Some(b) = bpm.get(&t.id) {
+                        if let Some(b) = bpm.get(&t.id).filter(|_| show_bpm) {
                             p.text(egui::pos2(rect.right() - 150.0, cy), egui::Align2::RIGHT_CENTER, format!("{:.0}", b), k::regular(11.0), TEXT_FAINT);
                         }
                         // Actions au survol
                         let mut acted = false;
                         let is_liked = liked.contains(&t.id);
                         if hovered || cur || is_liked {
-                            let heart_r = Rect::from_center_size(egui::pos2(rect.right() - 58.0, cy), egui::vec2(26.0, 26.0));
-                            let hr = ui.interact(heart_r, ui.scope_id().with(("heart", ri)), Sense::click());
+                            let heart_r = Rect::from_center_size(egui::pos2(rect.right() - if narrow { 20.0 } else { 58.0 }, cy), egui::vec2(26.0, 26.0));
+                            let hr = ui.interact(heart_r, ui.scope_id().with(("heart", ri, key)), Sense::click());
                             if hr.hovered() {
                                 p.rect_filled(heart_r, 6.0, SELECTED);
                             }
@@ -765,15 +852,16 @@ impl App {
                                 acted = true;
                             }
                         }
-                        if hovered || cur {
+                        if (hovered || cur) && !narrow {
                             let add_r = Rect::from_center_size(egui::pos2(rect.right() - 26.0, cy), egui::vec2(26.0, 26.0));
-                            let ar = ui.interact(add_r, ui.scope_id().with(("add", ri)), Sense::click());
+                            let ar = ui.interact(add_r, ui.scope_id().with(("add", ri, key)), Sense::click());
                             if ar.hovered() {
                                 p.rect_filled(add_r, 6.0, SELECTED);
                             }
-                            k::paint_icon_at(&p, add_r.shrink(8.0), Icon::Plus, TEXT_WEAK);
+                            k::paint_icon_at(&p, add_r.shrink(7.0), Icon::Queue, TEXT_WEAK);
                             if ar.on_hover_text(tr("Ajouter à la file")).clicked() {
                                 let _ = tx.send(Cmd::Enqueue(t.clone()));
+                                queued = true;
                                 acted = true;
                             }
                         }
@@ -783,10 +871,12 @@ impl App {
                         resp.context_menu(|ui| {
                             if ui.button(tr("Lire ensuite")).clicked() {
                                 let _ = tx.send(Cmd::PlayNext(t.clone()));
+                                queued = true;
                                 ui.close();
                             }
                             if ui.button(tr("Ajouter à la file")).clicked() {
                                 let _ = tx.send(Cmd::Enqueue(t.clone()));
+                                queued = true;
                                 ui.close();
                             }
                             if ui.button(tr("Lancer une radio")).clicked() {
@@ -816,7 +906,7 @@ impl App {
                         if hovered {
                             ui.painter().rect_filled(rect, 6.0, HOVER);
                         }
-                        let ic = Rect::from_min_size(egui::pos2(rect.left() + 44.0, rect.center().y - 17.0), egui::vec2(34.0, 34.0));
+                        let ic = Rect::from_min_size(egui::pos2(rect.left() + thumb_x, rect.center().y - 17.0), egui::vec2(34.0, 34.0));
                         let artist = url.starts_with("ytm:artist:") || url.contains("/channel/");
                         let radius = if artist { 17.0 } else { 4.0 };
                         match thumb.as_deref().and_then(|u| thumbs.thumb_url(u)) {
@@ -829,7 +919,7 @@ impl App {
                                 k::paint_icon_at(ui.painter(), ic.shrink(10.0), if artist { Icon::User } else { Icon::List }, col);
                             }
                         }
-                        let w = rect.right() - ic.right() - 140.0;
+                        let w = rect.right() - ic.right() - if narrow { 24.0 } else { 140.0 };
                         let g1 = k::truncated(ui, title, k::regular(13.0), TEXT, w);
                         if subtitle.is_empty() {
                             ui.painter().galley(egui::pos2(ic.right() + 12.0, rect.center().y - g1.size().y / 2.0), g1, TEXT);
@@ -845,14 +935,17 @@ impl App {
                 }
             }
         });
+        if queued {
+            self.toast(tr("Ajouté à la file"), ToastKind::Success);
+        }
         if let Some(t) = like {
             self.toggle_like(&t);
         }
         if let Some((t, u)) = open {
-            self.open_playlist(ctx, &t, &u);
+            self.open_from_list(|s| s.open_playlist(ctx, &t, &u));
         }
         if let Some(a) = artist_req {
-            self.open_artist(ctx, &a);
+            self.open_from_list(|s| s.open_artist(ctx, &a));
         }
         match add_req {
             Some((t, Some(p))) => self.add_to_playlist(&t, &p),
@@ -912,28 +1005,14 @@ impl App {
         }
     }
 
-    /// Page d'un artiste : on cherche son profil YouTube Music puis on affiche ses titres
+    /// Page d'un artiste
     pub fn open_artist(&mut self, ctx: &egui::Context, artist: &str) {
         // « A, B & C » : seul le premier artiste compte
         let name = artist.split([',', '&']).next().unwrap_or(artist).trim().to_string();
         if name.is_empty() {
             return;
         }
-        let api = self.api.clone();
-        let q = name.clone();
-        self.load(ctx, &name, move |yt| {
-            let found = api.search(&q, "artists")?;
-            let url = found
-                .into_iter()
-                .find_map(|i| match i {
-                    Item::Playlist { url, .. } if url.starts_with("ytm:artist:") => Some(url),
-                    _ => None,
-                })
-                .ok_or_else(|| tr("Artiste introuvable.").to_string())?;
-            let id = url.trim_start_matches("ytm:artist:");
-            let list = api.resolve("artist", id)?;
-            yt.list(&list, 200)
-        });
+        self.load(ctx, &name, Source::Artist(name.clone()));
     }
 
     // ------------------------------------------------------------------ File d'attente
@@ -952,10 +1031,7 @@ impl App {
                 });
             }
         }
-        egui::Panel::right("lyrics")
-            .resizable(true)
-            .default_size(320.0)
-            .size_range(260.0..=480.0)
+        side_panel(ui, "lyrics", 320.0, 260.0, 480.0)
             .show_separator_line(true)
             .frame(egui::Frame::new().fill(k::panel_fill()).inner_margin(Margin { left: 16, right: 12, top: 14, bottom: 10 }))
             .show(ui, |ui| {
@@ -995,10 +1071,7 @@ impl App {
     }
 
     fn queue_panel(&mut self, ui: &mut egui::Ui, st: &Shared) {
-        egui::Panel::right("queue")
-            .resizable(true)
-            .default_size(300.0)
-            .size_range(240.0..=440.0)
+        side_panel(ui, "queue", 300.0, 240.0, 440.0)
             .show_separator_line(true)
             .frame(egui::Frame::new().fill(k::panel_fill()).inner_margin(Margin { left: 10, right: 10, top: 14, bottom: 10 }))
             .show(ui, |ui| {
@@ -1026,17 +1099,19 @@ impl App {
                 let start = st.index.unwrap_or(0).saturating_sub(1);
                 let row_h = 44.0;
                 let total = st.queue.len().saturating_sub(start);
-                let mut drag = self.queue_drag;
+                let mut drag = self.queue_drag.filter(|(from, _)| st.queue.get(*from).is_some_and(|t| t.id == self.queue_drag_id));
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, total, |ui, range| {
                     for kk in range {
                         let i = start + kk;
                         let t = &st.queue[i];
                         let cur = st.index == Some(i);
                         let past = st.index.map(|c| i < c).unwrap_or(false);
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click_and_drag());
+                        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), row_h));
+                        let resp = ui.interact(rect, ui.scope_id().with(("queue", i, &t.id)), Sense::click_and_drag());
                         // Glisser-déposer : on note le titre attrapé et la ligne survolée
                         if resp.drag_started() {
                             drag = Some((i, i));
+                            self.queue_drag_id = t.id.clone();
                         }
                         if let (Some((from, _)), Some(p)) = (drag, ui.ctx().pointer_interact_pos()) {
                             if p.y >= rect.top() && p.y < rect.bottom() {
@@ -1110,7 +1185,11 @@ impl App {
                 let full = ui.max_rect();
                 let w = full.width();
                 let left = Rect::from_min_max(full.min, egui::pos2(full.left() + (w * 0.3).min(380.0), full.bottom()));
-                let right = Rect::from_min_max(egui::pos2(full.right() - (w * 0.3).min(360.0), full.top()), full.max);
+                // À droite : la place des commandes, moins nombreuses quand la fenêtre est étroite
+                let win_w = ui.ctx().content_rect().width();
+                let (end_label, end_menu) = (win_w >= 1150.0, win_w < 1020.0);
+                let right_w = if end_menu { 310.0 } else if end_label { 510.0 } else { 430.0 } + if st.sleep.is_some() { 70.0 } else { 0.0 };
+                let right = Rect::from_min_max(egui::pos2(full.right() - right_w, full.top()), full.max);
                 let center = Rect::from_min_max(egui::pos2(left.right() + 16.0, full.top()), egui::pos2(right.left() - 16.0, full.bottom()));
 
                 // Pochette + titre + actions
@@ -1183,10 +1262,12 @@ impl App {
                             let total = 28.0 * 2.0 + 34.0 + 2.0 * 14.0;
                             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
                             ui.spacing_mut().item_spacing.x = 14.0;
-                            if k::icon_button(ui, Icon::Prev, 28.0, TEXT_2).clicked() {
+                            if k::icon_button(ui, Icon::Prev, 28.0, TEXT_2).on_hover_text(format!("{} (Ctrl ←)", tr("Titre précédent"))).clicked() {
                                 let _ = self.tx.send(Cmd::Prev);
                             }
-                            if k::play_button(ui, cur.is_some() && !st.paused, 34.0).clicked() {
+                            let on = cur.is_some() && !st.paused;
+                            let tip = format!("{} ({})", if on { tr("Pause") } else { tr("Lecture") }, tr("Espace"));
+                            if k::play_button(ui, on, 34.0).on_hover_text(tip).clicked() {
                                 let _ = self.tx.send(Cmd::TogglePause);
                             }
                             let next = k::icon_button(ui, Icon::Next, 28.0, TEXT_2);
@@ -1200,8 +1281,11 @@ impl App {
                                 }
                             }
                             let ready = st.preload.iter().filter(|s| **s == 2).count();
-                            let next = if st.preload.is_empty() { next } else { next.on_hover_text(trf("Préchargés : {}/{}", &[&ready.to_string(), &st.preload.len().to_string()])) };
-                            if next.clicked() {
+                            let mut tip = format!("{} (Ctrl →)", tr("Titre suivant"));
+                            if !st.preload.is_empty() {
+                                tip += &format!("\n{}", trf("Préchargés : {}/{}", &[&ready.to_string(), &st.preload.len().to_string()]));
+                            }
+                            if next.on_hover_text(tip).clicked() {
                                 let _ = self.tx.send(Cmd::Next);
                             }
                             if st.loading {
@@ -1212,7 +1296,8 @@ impl App {
                         ui.horizontal(|ui| {
                             let pos = self.seek_drag.unwrap_or(st.pos);
                             ui.add_sized([40.0, 14.0], egui::Label::new(RichText::new(crate::fmt_time(pos)).size(11.0).color(TEXT_FAINT)));
-                            let width = ui.available_width() - 48.0;
+                            let bpm = st.index.and_then(|i| st.queue.get(i)).and_then(|t| st.bpm.get(&t.id));
+                            let width = (ui.available_width() - 48.0 - if bpm.is_some() { 56.0 } else { 0.0 }).max(40.0);
                             let frac = if st.dur > 0.0 { (pos / st.dur) as f32 } else { 0.0 };
                             let (resp, new) = k::slider_bar_themed(ui, frac, width);
                             if resp.dragged() || resp.drag_started() {
@@ -1223,7 +1308,7 @@ impl App {
                                 self.seek_drag = None;
                             }
                             ui.add_sized([40.0, 14.0], egui::Label::new(RichText::new(crate::fmt_time(st.dur)).size(11.0).color(TEXT_FAINT)));
-                            if let Some(b) = st.index.and_then(|i| st.queue.get(i)).and_then(|t| st.bpm.get(&t.id)) {
+                            if let Some(b) = bpm {
                                 ui.label(RichText::new(format!("{b:.0} BPM")).size(10.5).color(TEXT_FAINT));
                             }
                         });
@@ -1292,31 +1377,41 @@ impl App {
                             ui.label(RichText::new(txt).size(10.5).color(k::accent()));
                         }
                         ui.add_space(6.0);
-                        let sel = match self.cfg.end_mode {
-                            EndMode::Radio => 0,
-                            EndMode::Loop => 1,
-                            EndMode::Stop => 2,
-                            EndMode::One => 3,
-                        };
-                        let r = k::segmented(ui, &[("", Some(Icon::Radio)), ("", Some(Icon::Repeat)), ("", Some(Icon::Stop)), ("", Some(Icon::RepeatOne))], sel);
-                        if let Some(i) = r {
-                            let m = [EndMode::Radio, EndMode::Loop, EndMode::Stop, EndMode::One][i];
-                            self.cfg.end_mode = m;
-                            let _ = self.tx.send(Cmd::SetEndMode(m));
+                        let modes = [
+                            (EndMode::Radio, tr("Fin : radio"), Icon::Radio),
+                            (EndMode::Loop, tr("Fin : boucle"), Icon::Repeat),
+                            (EndMode::Stop, tr("Fin : arrêt"), Icon::Stop),
+                            (EndMode::One, tr("Répéter le titre"), Icon::RepeatOne),
+                        ];
+                        let sel = modes.iter().position(|m| m.0 == self.cfg.end_mode).unwrap_or(0);
+                        let mut picked = None;
+                        if end_menu {
+                            let b = k::icon_button(ui, modes[sel].2, 28.0, TEXT_WEAK).on_hover_text(modes[sel].1);
+                            egui::Popup::menu(&b).show(|ui| {
+                                ui.set_min_width(150.0);
+                                for (i, m) in modes.iter().enumerate() {
+                                    if ui.selectable_label(i == sel, m.1).clicked() {
+                                        picked = Some(i);
+                                    }
+                                }
+                            });
+                        } else {
+                            picked = k::segmented(ui, &modes.map(|m| (m.1, Some(m.2))), sel);
+                        }
+                        if let Some(i) = picked {
+                            self.cfg.end_mode = modes[i].0;
+                            let _ = self.tx.send(Cmd::SetEndMode(modes[i].0));
                             self.cfg.save();
                         }
-                        ui.label(RichText::new(match self.cfg.end_mode {
-                            EndMode::Radio => tr("Fin : radio"),
-                            EndMode::Loop => tr("Fin : boucle"),
-                            EndMode::Stop => tr("Fin : arrêt"),
-                            EndMode::One => tr("Répéter le titre"),
-                        }).size(11.0).color(TEXT_FAINT));
+                        if end_label {
+                            ui.label(RichText::new(modes[picked.unwrap_or(sel)].1).size(11.0).color(TEXT_FAINT));
+                        }
                     });
                 });
             });
         if let Some(a) = artist_req {
             let ctx = ui.ctx().clone();
-            self.open_artist(&ctx, &a);
+            self.open_from_list(|s| s.open_artist(&ctx, &a));
         }
     }
 
@@ -1514,7 +1609,8 @@ impl App {
                     });
                     if auto {
                         changed = true;
-                        if let Err(e) = crate::win::set_autostart(self.cfg.autostart, self.cfg.start_minimized) {
+                        let r = if self.demo.is_none() { crate::win::set_autostart(self.cfg.autostart, self.cfg.start_minimized) } else { Ok(()) };
+                        if let Err(e) = r {
                             self.error = trf("Démarrage auto impossible : {}", &[&e.to_string()]);
                         }
                     }
@@ -1635,26 +1731,31 @@ impl App {
         self.selected_nav = format!("« {q} »");
         self.results_title = self.selected_nav.clone();
         self.search = Some(SearchState { query: q, tab: 0, cache: Default::default() });
+        self.source = None;
+        self.back = None;
         self.show_search_tab(ctx, 0);
     }
 
     /// Affiche un onglet : depuis le cache, sinon une seule requête
-    fn show_search_tab(&mut self, ctx: &egui::Context, tab: usize) {
+    pub(crate) fn show_search_tab(&mut self, ctx: &egui::Context, tab: usize) {
         let Some(s) = &mut self.search else { return };
         s.tab = tab;
+        self.filter.clear();
+        self.load_error = false;
+        self.req += 1;
         if let Some(items) = s.cache.get(&tab) {
             self.results = items.clone();
             self.busy = false;
             return;
         }
-        let (q, section) = (s.query.clone(), SEARCH_TABS[tab].1);
+        let (q, section, req) = (s.query.clone(), SEARCH_TABS[tab].1, self.req);
         self.results.clear();
         self.busy = true;
         let (yt, api, tx, c) = (self.yt.clone(), self.api.clone(), self.job_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             // Titres / vidéos : yt-dlp ; albums, artistes, playlists : API YouTube Music (noms et pochettes)
             let r = if tab <= 1 { yt.search(&q, section) } else { api.search(&q, section) };
-            let _ = tx.send(crate::Job::Search(q, tab, r));
+            let _ = tx.send(crate::Job::Search(req, q, tab, r));
             c.request_repaint();
         });
     }
@@ -2022,6 +2123,11 @@ impl App {
                 plain && i.key_pressed(Key::M),
             )
         });
+        if find && self.palette.is_none() && self.filter_visible() {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("list-filter")));
+            ctx.request_repaint();
+            return;
+        }
         if palette || find {
             if self.palette.is_some() {
                 self.palette = None;
@@ -2030,7 +2136,15 @@ impl App {
             }
             return;
         }
-        if self.palette.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.palette.is_some() {
+            return;
+        }
+        // Retour arrière : bouton « précédent » de la souris ou Alt+←
+        let typing = ctx.egui_wants_keyboard_input();
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1) || (!typing && i.modifiers.alt && !i.modifiers.command && i.key_pressed(Key::ArrowLeft))) {
+            self.go_back(ctx);
+        }
+        if typing {
             return;
         }
         if space {
@@ -2069,6 +2183,16 @@ impl App {
     }
 }
 
+/// Panneau de droite : réduit au minimum dans une petite fenêtre, sans toucher à la largeur choisie en grand
+fn side_panel(ui: &egui::Ui, id: &str, default: f32, min: f32, max: f32) -> egui::Panel {
+    let avail = ui.available_width();
+    if avail < 660.0 {
+        egui::Panel::right(format!("{id}-etroit")).resizable(false).exact_size(240.0)
+    } else {
+        egui::Panel::right(id.to_string()).resizable(true).default_size(default).size_range(min..=max.min(avail - 340.0))
+    }
+}
+
 fn step(ui: &mut egui::Ui, n: &str, text: &str) {
     ui.add_space(4.0);
     ui.horizontal_top(|ui| {
@@ -2089,7 +2213,7 @@ fn quick_card(ui: &mut egui::Ui, w: f32, icon: Icon, title: &str, sub: &str, col
     p.rect(ic, 8.0, color.gamma_multiply(0.18), Stroke::new(1.0, color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
     k::paint_icon_at(p, ic.shrink(9.0), icon, color);
     p.text(egui::pos2(ic.right() + 12.0, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, title, k::bold(13.0), TEXT);
-    let g = k::truncated(ui, sub, k::regular(12.0), TEXT_WEAK, rect.right() - ic.right() - 24.0);
+    let g = k::truncated(ui, sub, k::regular(12.0), TEXT_WEAK, rect.right() - ic.right() - 18.0);
     ui.painter().galley(egui::pos2(ic.right() + 12.0, rect.center().y + 2.0), g, TEXT_WEAK);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -2188,7 +2312,7 @@ fn local_hour() -> u32 {
 /// Colonne centrée de largeur max `max_w` (pages Accueil et Réglages)
 fn centered_column(ui: &mut egui::Ui, max_w: f32, top: f32, add: impl FnOnce(&mut egui::Ui)) {
     let avail = ui.available_width();
-    let w = (avail - 64.0).min(max_w).max(200.0);
+    let w = (avail - if avail < 400.0 { 32.0 } else { 64.0 }).min(max_w).max(200.0);
     let pad = ((avail - w) / 2.0).max(0.0);
     ui.add_space(top);
     ui.horizontal(|ui| {

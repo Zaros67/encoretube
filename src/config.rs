@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedPlaylist {
@@ -136,6 +137,11 @@ pub fn base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Dernier contenu connu de config.json
+static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// config.json illisible et non copié : on ne l'écrase pas
+static NO_SAVE: AtomicBool = AtomicBool::new(false);
+
 fn config_path() -> PathBuf {
     base_dir().join("config.json")
 }
@@ -158,35 +164,87 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let cfg = std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        // Écrit le fichier au premier lancement pour qu'il soit modifiable à la main
-        Self::save(&cfg);
+        let mut tries = 0;
+        let read = loop {
+            let r = match std::fs::read_to_string(config_path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let cfg = Self::default();
+                    cfg.save();
+                    return cfg;
+                }
+                Ok(s) => serde_json::from_str::<Self>(&s).map(|cfg| (cfg, s)).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            tries += 1;
+            if r.is_ok() || tries == 5 {
+                break r;
+            }
+            // Fichier peut-être occupé un instant (antivirus, autre processus)
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let cfg = match read {
+            Ok((cfg, text)) => {
+                NO_SAVE.store(false, Ordering::Relaxed);
+                *LAST.lock().unwrap() = text;
+                cfg
+            }
+            Err(e) => {
+                log(&format!("config.json illisible, réglages par défaut : {e}"));
+                // Sans copie de secours, on n'écrase pas le fichier d'origine
+                if let Err(e) = std::fs::copy(config_path(), base_dir().join("config.json.bad")) {
+                    log(&format!("Copie dans config.json.bad impossible, réglages non enregistrés cette fois : {e}"));
+                    NO_SAVE.store(true, Ordering::Relaxed);
+                }
+                Self::default()
+            }
+        };
+        // Complète le fichier (nouveaux réglages) pour qu'il soit modifiable à la main
+        cfg.save();
         cfg
     }
 
     /// N'écrit le fichier que s'il a changé
     pub fn save(&self) {
-        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        if NO_SAVE.load(Ordering::Relaxed) {
+            return;
+        }
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let mut last = LAST.lock().unwrap();
-            if *last != s {
-                let _ = std::fs::write(config_path(), &s);
+            if *last != s && write_atomic(&config_path(), &s) {
                 *last = s;
             }
         }
     }
 }
 
+/// Écrit à côté (.tmp) puis renomme : une coupure ne laisse jamais un fichier à moitié écrit
+pub fn write_atomic(path: &std::path::Path, text: &str) -> bool {
+    use std::io::Write;
+    // Deux fils peuvent écrire le même fichier (interface et télécommande)
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock();
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id())); // deux processus au lancement : chacun le sien
+    let res = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if let Err(e) = &res {
+        let _ = std::fs::remove_file(&tmp);
+        log(&format!("Écriture de {} impossible : {e}", path.display()));
+    }
+    res.is_ok()
+}
+
 /// Durée du fondu changée depuis la télécommande : écrite tout de suite, car l'interface
 /// (qui enregistre d'habitude les réglages) ne tourne pas quand la fenêtre est cachée
 pub fn patch_crossfade(secs: f32) {
+    if NO_SAVE.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(mut v) = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return };
     v["crossfade_secs"] = secs.into();
     if let Ok(s) = serde_json::to_string_pretty(&v) {
-        let _ = std::fs::write(config_path(), s);
+        write_atomic(&config_path(), &s);
     }
 }
 
@@ -204,5 +262,21 @@ pub fn log(msg: &str) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ecriture_atomique() {
+        let dir = std::env::temp_dir().join(format!("encoretube-atomic-{}", std::process::id()));
+        let (p, blocked) = (dir.join("a.json"), dir.join("dossier"));
+        std::fs::create_dir_all(blocked.join("plein")).unwrap();
+        assert!(super::write_atomic(&p, "ancien") && super::write_atomic(&p, "neuf"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "neuf");
+        // Échec (la cible est un dossier) : signalé, sans laisser de .tmp
+        assert!(!super::write_atomic(&blocked, "x"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

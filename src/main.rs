@@ -69,8 +69,7 @@ fn show_window(h: isize, ctx: &egui::Context) {
 fn main() -> eframe::Result {
     // Processus de connexion Google (fenêtre à part, lancée par l'appli)
     if std::env::args().any(|a| a == "--login") {
-        let ok = login::run(icon_rgba(32));
-        std::process::exit(if ok { 0 } else { 1 });
+        std::process::exit(login::run(icon_rgba(32), std::env::args().any(|a| a == "--silent")));
     }
     i18n::apply(Config::load().language);
     // Après une mise à jour, l'ancienne version se ferme : on attend qu'elle libère la place
@@ -127,6 +126,28 @@ mod win {
     }
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    const APPROVED_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    /// Entrée laissée par l'ancien nom de l'appli : Some(démarrage réduit) si elle existe
+    /// et n'est pas désactivée dans le Gestionnaire des tâches
+    pub fn old_autostart() -> Option<bool> {
+        use std::os::windows::process::CommandExt;
+        let query = |key: &str| {
+            let out = Command::new("reg").creation_flags(0x0800_0000).args(["query", key, "/v", "YTM Lite"]).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let run = query(RUN_KEY)?;
+        if query(APPROVED_KEY).is_some_and(|s| startup_disabled(&s)) {
+            return None;
+        }
+        Some(run.contains("--minimized"))
+    }
+
+    /// Réponse de `reg query` sur StartupApproved : premier octet impair = désactivé
+    pub fn startup_disabled(out: &str) -> bool {
+        out.split("REG_BINARY").nth(1).and_then(|v| u8::from_str_radix(v.trim().get(..2)?, 16).ok()).is_some_and(|b| b & 1 == 1)
+    }
 
     /// Ajoute / retire EncoreTube des programmes lancés avec Windows
     pub fn set_autostart(on: bool, minimized: bool) -> Result<(), String> {
@@ -187,6 +208,9 @@ mod win {
 mod win {
     pub fn hide(_: isize) {}
     pub fn show(_: isize) {}
+    pub fn old_autostart() -> Option<bool> {
+        None
+    }
     pub fn set_autostart(_: bool, _: bool) -> Result<(), String> {
         Ok(())
     }
@@ -227,7 +251,8 @@ enum Job {
     Action(Result<String, String>),
     PlaylistCreated(Result<(String, String), String>, Option<String>),
     LikeFailed(String, bool, String),
-    Results(String, Result<Vec<Item>, String>),
+    /// Contenu d'une liste : numéro de la demande, éléments
+    Results(u64, Result<Vec<Item>, String>),
     Imported(Result<Vec<(String, String)>, String>),
     Tools(Result<tools::Tools, String>),
     ToolsUpdated(Result<String, String>),
@@ -236,14 +261,35 @@ enum Job {
     LoginFinished(bool),
     /// Session reçue de l'extension ; true = premier compte connecté
     ExtensionCookies(bool),
-    /// Résultat d'une recherche : requête, onglet, éléments
-    Search(String, usize, Result<Vec<Item>, String>),
+    /// Résultat d'une recherche : numéro de la demande, requête, onglet, éléments
+    Search(u64, String, usize, Result<Vec<Item>, String>),
     UpdateFound(Result<Option<update::UpdateInfo>, String>),
     UpdateInstalled(Result<(), String>),
     Lyrics(String, Result<Option<(String, String)>, String>),
     /// J'aime et fondu changés depuis la télécommande (déjà appliqués, l'interface se met à jour)
     RemoteLiked(String, bool),
     RemoteCrossfade(f32),
+}
+
+/// D'où vient la liste affichée (pour la recharger ou la garder en mémoire)
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Source {
+    Liked,
+    History,
+    Playlist(String),
+    Artist(String),
+}
+
+/// Liste quittée en ouvrant un artiste ou un album (retour arrière)
+struct Page {
+    source: Option<Source>,
+    nav: String,
+    title: String,
+    results: Vec<Item>,
+    search: Option<views::SearchState>,
+    filter: String,
+    busy: bool,
+    load_error: bool,
 }
 
 struct Background {
@@ -261,7 +307,16 @@ struct App {
 
     job_tx: Sender<Job>,
     job_rx: Receiver<Job>,
+    /// La liste affichée est en cours de chargement
     busy: bool,
+    importing: bool,
+    /// Numéro de la dernière demande de liste : une réponse plus ancienne est ignorée
+    req: u64,
+    load_error: bool,
+    source: Option<Source>,
+    /// Titres likés et playlists déjà ouverts : affichés tout de suite, rafraîchis derrière
+    lists: std::collections::HashMap<Source, Vec<Item>>,
+    back: Option<Page>,
     error: String,
 
     results: Vec<Item>,
@@ -283,6 +338,10 @@ struct App {
     demo: Option<Shared>,
     api: Arc<ytapi::YtApi>,
     liked: HashSet<String>,
+    /// Titres dont le j'aime a été changé ici : une liste demandée avant ne l'écrase pas
+    like_changed: std::collections::HashMap<String, Instant>,
+    /// Heure de la dernière demande de liste
+    req_at: Instant,
     hide_on_start: bool,
     taskbar: Option<win::Taskbar>,
     taskbar_tried: bool,
@@ -305,7 +364,6 @@ struct App {
     art_color: Option<egui::Color32>,
     search: Option<views::SearchState>,
     auto_login: bool,
-    login_child: Arc<Mutex<Option<std::process::Child>>>,
     login_cancelled: bool,
     update: Option<update::UpdateInfo>,
     updating: bool,
@@ -317,6 +375,8 @@ struct App {
     recent_at: Option<std::time::Instant>,
     /// Glisser-déposer dans la file : (titre déplacé, emplacement visé)
     queue_drag: Option<(usize, usize)>,
+    /// Titre glissé : si la file change pendant le geste, on l'annule
+    queue_drag_id: String,
     /// Mini-lecteur ouvert
     mini: bool,
     mini_shown: bool,
@@ -431,6 +491,12 @@ impl App {
             job_tx,
             job_rx,
             busy: false,
+            importing: false,
+            req: 0,
+            load_error: false,
+            source: None,
+            lists: Default::default(),
+            back: None,
             error: String::new(),
             results: Vec::new(),
             results_title: String::new(),
@@ -448,6 +514,8 @@ impl App {
             demo: None,
             api: api.clone(),
             liked: HashSet::new(),
+            like_changed: Default::default(),
+            req_at: Instant::now(),
             hide_on_start: minimized,
             taskbar: None,
             taskbar_tried: false,
@@ -470,7 +538,6 @@ impl App {
             art_color: None,
             search: None,
             auto_login: false,
-            login_child: Arc::new(Mutex::new(None)),
             login_cancelled: false,
             update: None,
             updating: false,
@@ -479,6 +546,7 @@ impl App {
             recent: Vec::new(),
             recent_at: None,
             queue_drag: None,
+            queue_drag_id: String::new(),
             mini: false,
             mini_shown: false,
             mini_state: mini_state.clone(),
@@ -487,11 +555,22 @@ impl App {
             lyrics: None,
             remote,
         };
-        // Garde le chemin de l'exe à jour dans le démarrage auto (si l'appli a été déplacée)
-        if app.cfg.autostart {
-            let _ = win::set_autostart(true, app.cfg.start_minimized);
+        let demo = std::env::var("YTM_DEMO").is_ok();
+        // Démarrage auto activé sous l'ancien nom « YTM Lite » : repris une fois
+        if !demo && !app.cfg.autostart {
+            if let Some(minimized) = win::old_autostart() {
+                app.cfg.autostart = true;
+                app.cfg.start_minimized = minimized;
+                app.cfg.save();
+            }
         }
-        if std::env::var("YTM_DEMO").is_ok() {
+        // Garde le chemin de l'exe à jour dans le démarrage auto (si l'appli a été déplacée)
+        if !demo && app.cfg.autostart {
+            if let Err(e) = win::set_autostart(true, app.cfg.start_minimized) {
+                config::log(&format!("démarrage auto : {e}"));
+            }
+        }
+        if demo {
             app.setup_demo(&cc.egui_ctx);
             app.show_welcome = std::env::var("YTM_WELCOME").is_ok();
             app.mini = std::env::var("YTM_MINI").is_ok();
@@ -508,67 +587,159 @@ impl App {
         app
     }
 
-    fn load(&mut self, ctx: &egui::Context, title: &str, f: impl FnOnce(&Ytdlp) -> Result<Vec<Item>, String> + Send + 'static) {
-        self.busy = true;
+    fn load(&mut self, ctx: &egui::Context, title: &str, source: Source) {
         self.search = None;
+        self.back = None;
         self.selected_nav = title.to_string();
         self.results_title = title.to_string();
-        self.results.clear();
+        self.results = self.lists.get(&source).cloned().unwrap_or_default();
         self.filter.clear();
         self.view = View::List;
-        let (yt, tx, ctx, title) = (self.yt.clone(), self.job_tx.clone(), ctx.clone(), title.to_string());
+        self.source = Some(source);
+        self.fetch(ctx);
+    }
+
+    /// Demande le contenu de la liste affichée (en arrière-plan)
+    fn fetch(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.source.clone() else { return };
+        self.req += 1;
+        self.req_at = Instant::now();
+        self.busy = true;
+        self.load_error = false;
+        let (yt, api, tx, ctx, req) = (self.yt.clone(), self.api.clone(), self.job_tx.clone(), ctx.clone(), self.req);
         std::thread::spawn(move || {
-            let r = f(&yt);
-            let _ = tx.send(Job::Results(title, r));
+            let r = match &source {
+                Source::Liked => liked_tracks(&api, &yt),
+                Source::History => Ok(history::load().into_iter().map(Item::Track).collect()),
+                Source::Playlist(url) => playlist_items(&api, &yt, url),
+                Source::Artist(name) => artist_tracks(&api, &yt, name),
+            };
+            let _ = tx.send(Job::Results(req, r));
             ctx.request_repaint();
         });
     }
 
+    /// Relance le chargement de la liste ou de l'onglet de recherche affiché
+    fn reload(&mut self, ctx: &egui::Context) {
+        match self.search.as_ref().map(|s| s.tab) {
+            Some(tab) => self.show_search_tab(ctx, tab),
+            None => self.fetch(ctx),
+        }
+    }
+
+    fn show_result(&mut self, r: Result<Vec<Item>, String>) {
+        self.busy = false;
+        self.load_error = r.is_err();
+        match r {
+            Ok(items) => self.results = items,
+            Err(e) => self.error = e.trim_start_matches(ytdlp::PAUSE).to_string(),
+        }
+    }
+
+    /// Ouvre un artiste ou un album en gardant la liste quittée pour le retour arrière
+    fn open_from_list(&mut self, open: impl FnOnce(&mut Self)) {
+        if self.view != View::List {
+            open(self);
+            return;
+        }
+        let (req, old) = (self.req, self.back.take());
+        let page = Page {
+            source: self.source.clone(),
+            nav: self.selected_nav.clone(),
+            title: self.results_title.clone(),
+            results: self.results.clone(),
+            search: self.search.clone(),
+            filter: self.filter.clone(),
+            busy: self.busy,
+            load_error: self.load_error,
+        };
+        open(self);
+        // Rien d'ouvert, ou la même page : l'ancien retour reste valable
+        self.back = if self.req == req || self.source == page.source { old } else { Some(page) };
+    }
+
+    fn go_back(&mut self, ctx: &egui::Context) {
+        if self.view != View::List {
+            return;
+        }
+        let Some(p) = self.back.take() else { return };
+        self.req += 1;
+        self.source = p.source;
+        self.selected_nav = p.nav;
+        self.results_title = p.title;
+        self.results = p.results;
+        self.search = p.search;
+        self.filter = p.filter;
+        self.busy = false;
+        self.load_error = p.load_error;
+        // Quittée avant la fin du chargement : sa réponse a été ignorée, on redemande
+        if p.busy {
+            self.reload(ctx);
+        }
+    }
+
+    /// Changement de compte : plus rien de l'ancien en mémoire, réponses en route ignorées
+    fn forget_lists(&mut self) {
+        self.lists.clear();
+        self.back = None;
+        self.results.clear();
+        self.req += 1;
+        self.busy = false;
+    }
+
     /// Titres likés (playlist « LM » du compte)
     pub fn open_liked(&mut self, ctx: &egui::Context) {
-        let api = self.api.clone();
-        self.load(ctx, tr("Titres likés"), move |yt| liked_tracks(&api, yt));
+        self.load(ctx, tr("Titres likés"), Source::Liked);
     }
 
     fn open_playlist(&mut self, ctx: &egui::Context, name: &str, url: &str) {
-        let url = url.to_string();
-        let api = self.api.clone();
-        self.load(ctx, name, move |yt| playlist_items(&api, yt, &url));
+        self.load(ctx, name, Source::Playlist(url.to_string()));
     }
 
     fn poll_jobs(&mut self) {
         while let Ok(job) = self.job_rx.try_recv() {
-            self.busy = false;
             match job {
                 // Résultat d'une liste qu'on a quittée entre-temps : on l'ignore
-                Job::Results(title, _) if title != self.selected_nav => {}
-                Job::Search(q, tab, r) => {
-                    if self.search.as_ref().map(|s| s.query == q && s.tab == tab).unwrap_or(false) {
-                        match r {
-                            Ok(items) => {
-                                if let Some(s) = &mut self.search {
-                                    s.cache.insert(tab, items.clone());
+                Job::Results(req, _) if req != self.req => {}
+                Job::Search(req, q, tab, r) => {
+                    if let (Ok(items), Some(s)) = (&r, &mut self.search) {
+                        if s.query == q {
+                            s.cache.insert(tab, items.clone());
+                        }
+                    }
+                    if req == self.req {
+                        self.show_result(r);
+                    }
+                }
+                Job::Results(_, r) => {
+                    if let (Ok(items), Some(source)) = (&r, &self.source) {
+                        if *source == Source::Liked {
+                            // 10 s de marge : le j'aime envoyé juste avant la demande peut ne pas y figurer
+                            let recent = |id: &str| self.like_changed.get(id).is_some_and(|at| *at + std::time::Duration::from_secs(10) > self.req_at);
+                            for it in items {
+                                if let Item::Track(t) = it {
+                                    if recent(&t.id) {
+                                        continue;
+                                    }
+                                    self.liked.insert(t.id.clone());
+                                    self.remote.set_liked(&t.id, true);
                                 }
-                                self.results = items;
-                            }
-                            Err(e) => self.error = e.trim_start_matches(ytdlp::PAUSE).to_string(),
-                        }
-                    }
-                }
-                Job::Results(title, Ok(items)) => {
-                    if title == tr("Titres likés") {
-                        for it in &items {
-                            if let Item::Track(t) = it {
-                                self.liked.insert(t.id.clone());
-                                self.remote.set_liked(&t.id, true);
                             }
                         }
+                        // Gardées en mémoire : seulement les listes de la barre latérale
+                        let keep = match source {
+                            Source::Liked => true,
+                            Source::Playlist(url) => self.cfg.playlists.iter().any(|p| p.url == *url),
+                            _ => false,
+                        };
+                        if keep {
+                            self.lists.insert(source.clone(), items.clone());
+                        }
                     }
-                    self.results = items;
-                    self.results_title = title;
+                    self.show_result(r);
                 }
-                Job::Results(_, Err(e)) => self.error = e.trim_start_matches(ytdlp::PAUSE).to_string(),
                 Job::Imported(Ok(items)) => {
+                    self.importing = false;
                     let mut added = 0;
                     for (title, url) in items {
                         if !self.cfg.playlists.iter().any(|p| p.url == url) {
@@ -591,14 +762,18 @@ impl App {
                 Job::Action(Ok(msg)) => self.error = msg,
                 Job::Action(Err(e)) => self.error = e,
                 Job::LikeFailed(id, was_on, e) => {
+                    self.like_changed.remove(&id);
                     self.remote.set_liked(&id, !was_on);
                     if was_on { self.liked.remove(&id); } else { self.liked.insert(id); }
                     self.error = e;
                 }
-                Job::Imported(Err(e)) => self.error = trf("Import impossible ({}). Ajoute tes playlists par URL.", &[&e]),
+                Job::Imported(Err(e)) => {
+                    self.importing = false;
+                    self.error = trf("Import impossible ({}). Ajoute tes playlists par URL.", &[&e]);
+                }
                 Job::Tools(Ok(t)) => {
                     *self.tools_status.lock().unwrap() = String::new();
-                    self.on_tools_ready(t);
+                    self.on_tools_ready(t, true);
                 }
                 Job::Tools(Err(e)) => {
                     self.tools_failed = true;
@@ -648,8 +823,15 @@ impl App {
                     self.updating = false;
                     self.error = trf("Mise à jour impossible : {}", &[&e]);
                 }
-                Job::LikedIds(ids) => self.liked.extend(ids),
+                Job::LikedIds(ids) => {
+                    self.liked.extend(ids.into_iter().filter(|id| !self.like_changed.contains_key(id)));
+                    // La télécommande a reçu la liste brute : on y remet les choix faits entre-temps
+                    for id in self.like_changed.keys() {
+                        self.remote.set_liked(id, self.liked.contains(id));
+                    }
+                }
                 Job::RemoteLiked(id, on) => {
+                    self.like_changed.insert(id.clone(), Instant::now());
                     if on { self.liked.insert(id); } else { self.liked.remove(&id); }
                 }
                 Job::RemoteCrossfade(s) => {
@@ -657,6 +839,8 @@ impl App {
                     self.cfg.save();
                 }
                 Job::ExtensionCookies(new) => {
+                    // Peut-être un autre compte
+                    self.lists.clear();
                     if new || self.show_welcome {
                         self.on_account_connected();
                     }
@@ -675,7 +859,8 @@ impl App {
         }
     }
 
-    fn on_tools_ready(&mut self, t: tools::Tools) {
+    /// `startup` : au démarrage, la session est d'abord renouvelée en silence
+    fn on_tools_ready(&mut self, t: tools::Tools, startup: bool) {
         self.tools = Some(t.clone());
         self.refresh_ytdlp_version();
         // Mise à jour de yt-dlp une fois par jour, en silence
@@ -690,6 +875,9 @@ impl App {
         if self.yt.has_cookies() {
             let (yt, api, tx, remote) = (self.yt.clone(), self.api.clone(), self.job_tx.clone(), self.remote.clone());
             std::thread::spawn(move || {
+                if startup {
+                    login::refresh(Instant::now());
+                }
                 if let Ok(items) = liked_tracks(&api, &yt) {
                     let ids: Vec<String> = items.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t.id) } else { None }).collect();
                     remote.add_liked(&ids);
@@ -704,27 +892,15 @@ impl App {
         if self.login_running {
             return;
         }
-        let Ok(exe) = std::env::current_exe() else { return };
-        let Ok(child) = std::process::Command::new(exe).arg("--login").spawn() else {
+        let Ok(id) = login::spawn(false) else {
             self.error = tr("Impossible d'ouvrir la fenêtre de connexion.").into();
             return;
         };
         self.login_running = true;
         self.login_cancelled = false;
-        *self.login_child.lock().unwrap() = Some(child);
-        let (tx, slot) = (self.job_tx.clone(), self.login_child.clone());
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let mut g = slot.lock().unwrap();
-            let Some(c) = g.as_mut() else {
-                let _ = tx.send(Job::LoginFinished(false));
-                return;
-            };
-            if let Ok(Some(status)) = c.try_wait() {
-                *g = None;
-                let _ = tx.send(Job::LoginFinished(status.success()));
-                return;
-            }
+        let tx = self.job_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Job::LoginFinished(login::wait(id, std::time::Duration::MAX) == Some(login::OK)));
         });
     }
 
@@ -734,11 +910,10 @@ impl App {
         if self.login_running {
             return;
         }
-        let dir = config::base_dir();
-        let _ = std::fs::remove_file(dir.join("cookies.txt"));
-        let _ = std::fs::remove_dir_all(dir.join("webview"));
-        let _ = std::fs::remove_dir_all(dir.join("cookies-ytdlp"));
+        login::erase_session();
+        self.forget_lists();
         self.liked.clear();
+        self.like_changed.clear();
         self.remote.clear_liked();
         config::log("Compte déconnecté par l'utilisateur");
         self.error = tr("Compte déconnecté.").into();
@@ -746,19 +921,20 @@ impl App {
 
     /// Ferme la fenêtre de connexion si elle est ouverte (« Plus tard »)
     fn cancel_login(&mut self) {
-        if let Some(mut c) = self.login_child.lock().unwrap().take() {
-            let _ = c.kill();
+        if login::stop() {
             self.login_cancelled = true;
+            config::log("Connexion annulée (fenêtre)");
         }
     }
 
     fn on_account_connected(&mut self) {
+        self.forget_lists();
         self.cfg.welcomed = true;
         self.cfg.save();
         self.show_welcome = false;
         self.error = tr("Compte connecté. Bonne écoute !").into();
         if let Some(t) = self.tools.clone() {
-            self.on_tools_ready(t);
+            self.on_tools_ready(t, false);
         }
         self.pending_liked = true; // ouvre « Titres likés » à l'image suivante
 
@@ -831,14 +1007,14 @@ impl App {
     }
 
     fn import_playlists(&mut self, ctx: &egui::Context) {
-        if self.busy {
+        if self.importing {
             return;
         }
         if !self.yt.has_cookies() {
             self.error = tr("Connecte ton compte pour importer tes playlists.").into();
             return;
         }
-        self.busy = true;
+        self.importing = true;
         let (api, yt, tx, c) = (self.api.clone(), self.yt.clone(), self.job_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             // D'abord l'API de YT Music (fiable), sinon yt-dlp
@@ -864,6 +1040,7 @@ impl App {
     fn toggle_like(&mut self, t: &Track) {
         let on = !self.liked.contains(&t.id);
         if on { self.liked.insert(t.id.clone()); } else { self.liked.remove(&t.id); }
+        self.like_changed.insert(t.id.clone(), Instant::now());
         self.remote.set_liked(&t.id, on);
         let (api, tx, id) = (self.api.clone(), self.job_tx.clone(), t.id.clone());
         std::thread::spawn(move || {
@@ -1028,7 +1205,13 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_jobs();
+        // Menu ouvert ou clic en cours : les listes ne bougent pas sous la souris, les réponses attendent
+        let clicking = ctx.input(|i| (i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) && i.viewport().minimized != Some(true));
+        if !HIDDEN.load(Ordering::Relaxed) && ctx.input(|i| i.viewport().minimized != Some(true)) && (clicking || egui::Popup::is_any_open(ctx)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        } else {
+            self.poll_jobs();
+        }
         self.remote.sync(&self.cfg.playlists, self.cfg.crossfade_secs);
         if std::mem::take(&mut self.hide_on_start) && self._tray.is_some() {
             if let Some(h) = self.hwnd {
@@ -1189,6 +1372,20 @@ fn playlist_items(api: &ytapi::YtApi, yt: &ytdlp::Ytdlp, url: &str) -> Result<Ve
     }
 }
 
+/// Titres d'un artiste : on cherche son profil YouTube Music puis on liste ses titres
+fn artist_tracks(api: &ytapi::YtApi, yt: &ytdlp::Ytdlp, name: &str) -> Result<Vec<Item>, String> {
+    let url = api
+        .search(name, "artists")?
+        .into_iter()
+        .find_map(|i| match i {
+            Item::Playlist { url, .. } if url.starts_with("ytm:artist:") => Some(url),
+            _ => None,
+        })
+        .ok_or_else(|| tr("Artiste introuvable.").to_string())?;
+    let list = api.resolve("artist", url.trim_start_matches("ytm:artist:"))?;
+    yt.list(&list, 200)
+}
+
 /// Titres likés : l'API de YT Music d'abord (comme le site), yt-dlp en secours
 fn liked_tracks(api: &ytapi::YtApi, yt: &ytdlp::Ytdlp) -> Result<Vec<Item>, String> {
     api.playlist_tracks("LM", 2000).or_else(|api_err| {
@@ -1197,4 +1394,15 @@ fn liked_tracks(api: &ytapi::YtApi, yt: &ytdlp::Ytdlp) -> Result<Vec<Item>, Stri
             if expired_session(&e) || expired_session(&api_err) { tr("ta connexion Google a expiré, reconnecte ton compte").to_string() } else { e }
         })
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn startup_approved_first_byte() {
+        let line = |v: &str| format!("\nHKEY_CURRENT_USER\\Software\n    YTM Lite    REG_BINARY    {v}\n");
+        assert!(crate::win::startup_disabled(&line("0300000011223344")));
+        assert!(!crate::win::startup_disabled(&line("020000000000")));
+        assert!(!crate::win::startup_disabled(""));
+    }
 }

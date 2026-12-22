@@ -45,8 +45,17 @@ impl YtApi {
         self.post_with(endpoint, body, true)
     }
 
-    /// `auth = false` : requête anonyme (recherche publique, sans exposer le compte)
-    fn post_with(&self, endpoint: &str, mut body: Value, auth_needed: bool) -> Result<Value, String> {
+    /// `auth = false` : requête anonyme (recherche publique, sans exposer le compte).
+    /// Session refusée : on la renouvelle en silence, puis on relance la requête une fois.
+    fn post_with(&self, endpoint: &str, body: Value, auth_needed: bool) -> Result<Value, String> {
+        let start = std::time::Instant::now();
+        match self.send(endpoint, body.clone(), auth_needed) {
+            Err(e) if auth_needed && e.contains("refuse la connexion") && crate::login::refresh(start) => self.send(endpoint, body, auth_needed),
+            r => r,
+        }
+    }
+
+    fn send(&self, endpoint: &str, mut body: Value, auth_needed: bool) -> Result<Value, String> {
         let cookies = if auth_needed { self.read_cookies()? } else { HashMap::new() };
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut auth = Vec::new();
@@ -77,16 +86,17 @@ impl YtApi {
         let resp = req.send(body.to_string());
         match resp {
             Ok(mut r) => {
-                // Cookies de session renouvelés par Google : on les garde, comme un navigateur
-                if auth_needed {
-                    let updates: Vec<_> = r.headers().get_all("set-cookie").iter().filter_map(|h| h.to_str().ok()).filter_map(crate::cookies::parse_set_cookie).collect();
-                    crate::cookies::merge(&self.cookies, &updates);
-                }
+                let updates: Vec<_> = r.headers().get_all("set-cookie").iter().filter_map(|h| h.to_str().ok()).filter_map(crate::cookies::parse_set_cookie).collect();
                 let text = r.body_mut().read_to_string().unwrap_or_default();
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 // YouTube a répondu comme à un visiteur : la session n'est plus reconnue
                 if auth_needed && logged_out(&v) {
                     return Err("YouTube refuse la connexion : reconnecte ton compte".into());
+                }
+                // Cookies de session renouvelés par Google : on les garde, comme un navigateur
+                // (jamais ceux d'une réponse « déconnecté », qui abîmeraient la session)
+                if auth_needed {
+                    crate::cookies::merge(&self.cookies, &updates);
                 }
                 Ok(v)
             }
@@ -126,9 +136,11 @@ impl YtApi {
 }
 
 impl YtApi {
-    /// Vérifie que YouTube accepte la session de ce cookies.txt (Err si elle est refusée)
+    /// Vérifie que YouTube accepte la session de ce cookies.txt (Err si elle est refusée).
+    /// Appelé par le processus de connexion : `send`, pour ne pas relancer un renouvellement.
     pub fn check_session(&self) -> Result<(), String> {
-        self.post("browse", json!({ "browseId": "FEmusic_liked_playlists" })).map(|_| ())
+        let v = self.send("browse", json!({ "browseId": "FEmusic_liked_playlists" }), true)?;
+        if v.is_null() { Err("réponse illisible".into()) } else { Ok(()) }
     }
 
     /// Playlists de la bibliothèque (titre, URL), via la page « Playlists » de YT Music

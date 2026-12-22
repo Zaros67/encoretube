@@ -5,11 +5,15 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const THUMB: u32 = 96;
 const BG: u32 = 48;
 const MAX_TEXTURES: usize = 250;
 const WORKERS: usize = 4;
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Attente avant de redemander une image en échec
+const RETRY: Duration = Duration::from_secs(45);
 
 #[derive(Clone)]
 pub struct Art {
@@ -21,7 +25,7 @@ pub struct Art {
 enum State {
     Loading,
     Ready(Art),
-    Failed,
+    Failed(Instant),
 }
 
 type Job = String; // "t:<id>" vignette, "b:<id>" fond flou
@@ -64,7 +68,11 @@ impl Thumbs {
         while let Ok((key, img)) = self.rx.try_recv() {
             let state = match img {
                 Some((img, color)) => State::Ready(Art { tex: ctx.load_texture(key.clone(), img, TextureOptions::LINEAR), color }),
-                None => State::Failed,
+                None => {
+                    let failed = State::Failed(Instant::now());
+                    ctx.request_repaint_after(RETRY + Duration::from_secs(1)); // sinon rien ne relance l'essai à l'arrêt
+                    failed
+                }
             };
             self.map.insert(key, (state, self.frame));
         }
@@ -81,10 +89,11 @@ impl Thumbs {
         let frame = self.frame;
         if let Some((state, f)) = self.map.get_mut(&key) {
             *f = frame;
-            return match state {
-                State::Ready(a) => Some(a.clone()),
-                _ => None,
-            };
+            match state {
+                State::Ready(a) => return Some(a.clone()),
+                State::Failed(at) if at.elapsed() >= RETRY => {} // redemandée ci-dessous
+                _ => return None,
+            }
         }
         self.map.insert(key.clone(), (State::Loading, frame));
         let (lock, cv) = &*self.jobs;
@@ -126,7 +135,7 @@ fn fetch(key: &str) -> Option<(ColorImage, egui::Color32)> {
         demo_art(id)
     } else {
         let url = if kind == "u" { id.to_string() } else { format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg") };
-        let mut resp = ureq::get(&url).call().ok()?;
+        let mut resp = ureq::get(&url).config().timeout_global(Some(TIMEOUT)).build().call().ok()?;
         let bytes = resp.body_mut().read_to_vec().ok()?;
         image::load_from_memory(&bytes).ok()?
     };

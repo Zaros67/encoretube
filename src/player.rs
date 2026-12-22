@@ -102,6 +102,15 @@ pub struct Settings {
     pub hwnd: Option<isize>,
 }
 
+/// Commande qui agit sur la file ou la lecture (le reste : réglages, minuteur, cache)
+fn is_playback(c: &Cmd) -> bool {
+    use Cmd::*;
+    matches!(
+        c,
+        PlayList(..) | Radio(_) | Enqueue(_) | PlayNext(_) | JumpTo(_) | Move(..) | RemoveAt(_) | TogglePause | Play | Pause | Next | Prev | Seek(_) | SetShuffled(_)
+    )
+}
+
 pub fn spawn(ytdlp: Arc<Ytdlp>, settings: Settings, repaint: impl Fn() + Send + 'static) -> (Sender<Cmd>, Arc<Mutex<Shared>>) {
     let (tx, rx) = channel();
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -109,16 +118,44 @@ pub fn spawn(ytdlp: Arc<Ytdlp>, settings: Settings, repaint: impl Fn() + Send + 
     std::thread::Builder::new()
         .name("player".into())
         .spawn(move || {
-            let sink = match rodio::DeviceSinkBuilder::open_default_sink() {
-                Ok(s) => s,
-                Err(e) => {
-                    sh.lock().unwrap().status = crate::i18n::trf("Pas de sortie audio : {}", &[&e.to_string()]);
-                    return;
+            // Commandes reçues avant que la sortie audio soit prête : rejouées ensuite
+            let mut waiting = Vec::new();
+            let mut warned = false;
+            let sink = loop {
+                match rodio::DeviceSinkBuilder::open_default_sink() {
+                    Ok(s) => break s,
+                    Err(e) if !warned => {
+                        warned = true;
+                        crate::config::log(&format!("Pas de sortie audio, nouvel essai toutes les 2 s : {e}"));
+                        sh.lock().unwrap().status = crate::i18n::trf("Pas de sortie audio : {}", &[&e.to_string()]);
+                        repaint();
+                    }
+                    Err(_) => {}
+                }
+                let retry = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match rx.recv_timeout(retry.saturating_duration_since(Instant::now())) {
+                        // Rien n'a été joué : state.json est déjà à jour
+                        Ok(Cmd::Quit(done)) => {
+                            let _ = done.send(());
+                        }
+                        Ok(cmd) => {
+                            // Nouvelle file : les demandes de lecture d'avant ne comptent plus (un seul téléchargement)
+                            if matches!(cmd, Cmd::PlayList(..) | Cmd::Radio(_)) {
+                                waiting.retain(|c| !is_playback(c));
+                            }
+                            waiting.push(cmd);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(_) => return,
+                    }
                 }
             };
-            let resume = settings.resume.clone();
+            // Nouvelle file demandée pendant l'attente : elle remplace la reprise (position, pause)
+            let replaced = waiting.iter().any(|c| matches!(c, Cmd::PlayList(..) | Cmd::Radio(_)));
+            let resume = settings.resume.clone().filter(|_| !replaced);
             let mut engine = Engine::new(sink, ytdlp, settings, sh, tx2, Box::new(repaint));
-            engine.run(rx, resume);
+            engine.run(rx, resume, waiting);
         })
         .expect("thread lecteur");
     (tx, shared)
@@ -177,6 +214,19 @@ fn tempo_ratio(out_bpm: f32, in_bpm: f32) -> f32 {
         r *= 2.0;
     }
     r
+}
+
+/// Réponse de yt-dlp sans fichier audio m4a : direct, ou titre normal sans format lisible
+const NO_FORMAT: &str = "Requested format is not available";
+
+/// Radio en direct : pas de format audio, et pas de durée connue
+fn is_live(e: &str, duration: Option<f64>) -> bool {
+    duration.is_none() && e.contains(NO_FORMAT)
+}
+
+/// Titre retiré, bloqué ou sans format lisible : une autre version peut le remplacer (pas un direct)
+fn is_blocked(e: &str, duration: Option<f64>) -> bool {
+    !is_live(e, duration) && (e.contains("unavailable") || e.contains("not available"))
 }
 
 enum Event {
@@ -238,6 +288,8 @@ struct Engine {
     resume_seek: Option<f64>,
     start_paused: bool,
     last_save: Instant,
+    /// Empreinte du dernier state.json écrit (rien à réécrire si elle n'a pas changé)
+    saved_sig: u64,
     /// Sortie audio utilisée (pour suivre la sortie par défaut de Windows)
     sink_id: String,
     last_dev_check: Instant,
@@ -307,6 +359,7 @@ impl Engine {
             resume_seek: None,
             start_paused: false,
             last_save: Instant::now(),
+            saved_sig: 0,
             sink_id: default_device_id(),
             last_dev_check: Instant::now(),
             crossfade: s.crossfade,
@@ -318,7 +371,7 @@ impl Engine {
         }
     }
 
-    fn run(&mut self, rx: Receiver<Cmd>, resume: Option<(Vec<Track>, usize, f64)>) {
+    fn run(&mut self, rx: Receiver<Cmd>, resume: Option<(Vec<Track>, usize, f64)>, waiting: Vec<Cmd>) {
         if let Some((q, i, pos)) = resume {
             if i < q.len() {
                 self.queue = q;
@@ -327,6 +380,9 @@ impl Engine {
                 self.start_paused = true;
                 self.request(i, 0.0);
             }
+        }
+        for cmd in waiting {
+            self.handle(cmd);
         }
         loop {
             match rx.recv_timeout(Duration::from_millis(40)) {
@@ -425,7 +481,13 @@ impl Engine {
         let pos = self.current.as_ref().map(|d| d.fx.pos()).unwrap_or(0.0);
         let state = SavedState { queue: self.queue.clone(), index: i, pos };
         if let Ok(s) = serde_json::to_string(&state) {
-            let _ = std::fs::write(state_path(), s);
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            let sig = h.finish();
+            if sig != self.saved_sig && crate::config::write_atomic(&state_path(), &s) {
+                self.saved_sig = sig;
+            }
         }
     }
 
@@ -644,7 +706,7 @@ impl Engine {
         self.pending.insert(id.to_string());
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.dl_done.insert(id.to_string(), done.clone());
-        let meta = self.queue.iter().find(|t| t.id == id).map(|t| (t.title.clone(), t.artist.clone()));
+        let meta = self.queue.iter().find(|t| t.id == id).map(|t| (t.title.clone(), t.artist.clone(), t.duration));
         let (yt, tx, id, api) = (self.yt.clone(), self.ev_tx.clone(), id.to_string(), self.api.clone());
         std::thread::spawn(move || {
             // Titre déjà connu comme bloqué : directement sa version de remplacement
@@ -653,8 +715,8 @@ impl Engine {
                 None => yt.download(&id),
             };
             // Version bloquée : on cherche la même version du même artiste sur YouTube Music
-            if let (Err(e), Some((title, artist))) = (&r, &meta) {
-                if e.contains("unavailable") || e.contains("not available") {
+            if let (Err(e), Some((title, artist, duration))) = (&r, &meta) {
+                if is_blocked(e, *duration) {
                     crate::config::log(&format!("{id} indisponible, recherche d'une autre version de « {title} »"));
                     let first = artist.split([',', '&']).next().unwrap_or_default().trim();
                     let query = format!("{title} {first}");
@@ -713,9 +775,13 @@ impl Engine {
             }
             Event::Downloaded(id, Err(e)) => {
                 self.pending.remove(&id);
-                let title = self.queue.iter().find(|t| t.id == id).map(|t| t.title.clone()).unwrap_or(id.clone());
+                let (title, live) = self.queue.iter().find(|t| t.id == id).map(|t| (t.title.clone(), is_live(&e, t.duration))).unwrap_or((id.clone(), false));
                 self.status_at = Instant::now();
-                self.status = if e.contains("unavailable") || e.contains("not available") {
+                self.status = if live {
+                    crate::i18n::trf("« {} » : Direct non pris en charge", &[&title])
+                } else if e.contains(NO_FORMAT) {
+                    crate::i18n::trf("« {} » : aucun format audio lisible, titre ignoré.", &[&title])
+                } else if is_blocked(&e, None) {
                     crate::i18n::trf("« {} » est indisponible sur YouTube, titre ignoré.", &[&title])
                 } else {
                     crate::i18n::trf("Échec du téléchargement de « {} » : {}", &[&title, &e])
@@ -1402,6 +1468,15 @@ fn mix_plan(an_out: &Analysis, end_out: f64, pos: f64, an_in: Option<&Analysis>,
 mod tests {
     use super::*;
     use rodio::{Decoder, Source};
+
+    #[test]
+    fn direct_pas_remplace() {
+        let no_format = "ERROR: [youtube] abc: Requested format is not available. Use --list-formats";
+        assert!(is_live(no_format, None) && !is_blocked(no_format, None));
+        // Durée connue : titre normal, on cherche une autre version
+        assert!(!is_live(no_format, Some(210.0)) && is_blocked(no_format, Some(210.0)));
+        assert!(is_blocked("ERROR: [youtube] abc: Video unavailable", None));
+    }
 
     /// Pistes synthétiques A (sortant) et B (entrant) : les grosses caisses de B, jouées à la
     /// vitesse calculée et à partir du point calculé, doivent tomber sur les temps de A

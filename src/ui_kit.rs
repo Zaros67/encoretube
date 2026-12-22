@@ -16,7 +16,7 @@ pub const BORDER_STRONG: Color32 = Color32::from_rgb(46, 47, 53);
 pub const TEXT: Color32 = Color32::from_rgb(247, 248, 248);
 pub const TEXT_2: Color32 = Color32::from_rgb(190, 192, 199);
 pub const TEXT_WEAK: Color32 = Color32::from_rgb(138, 143, 152);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(105, 109, 117);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(125, 129, 138);
 /// Couleurs de la marque (celles de l'icône « Note aurore »)
 pub const PINK: Color32 = Color32::from_rgb(255, 92, 154);
 pub const VIOLET: Color32 = Color32::from_rgb(139, 124, 246);
@@ -199,6 +199,7 @@ pub enum Icon {
     Lyrics,
     Mini,
     Moon,
+    Back,
 }
 
 // ---------------------------------------------------------------- Polices
@@ -371,13 +372,13 @@ pub fn nav_item_tinted(ui: &mut Ui, label: &str, icon: Option<Icon>, selected: b
     resp
 }
 
-/// Bouton : `primary` = pilule blanche (Raycast), sinon bouton discret à bordure
+/// Bouton : `primary` = pilule blanche (Raycast), sinon bouton discret à bordure. Libellé vide = icône seule
 pub fn button(ui: &mut Ui, label: &str, icon: Option<Icon>, primary: bool) -> Response {
     let th = theme();
     let grad = primary && th.colorful;
     let text_col = if grad { Color32::WHITE } else if primary { Color32::from_rgb(12, 12, 14) } else { TEXT };
     let galley = ui.painter().layout_no_wrap(label.to_string(), bold(12.5), text_col);
-    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let icon_w = if icon.is_none() { 0.0 } else if label.is_empty() { 12.0 } else { 20.0 };
     let size = egui::vec2(galley.size().x + icon_w + 24.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
@@ -476,13 +477,13 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Sélecteur à segments ; renvoie l'index cliqué
+/// Sélecteur à segments ; renvoie l'index cliqué. Avec une icône, le libellé passe en infobulle
 pub fn segmented(ui: &mut Ui, options: &[(&str, Option<Icon>)], selected: usize) -> Option<usize> {
     let mut clicked = None;
     let font = regular(12.0);
     let widths: Vec<f32> = options
         .iter()
-        .map(|(l, ic)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), TEXT).size().x + if ic.is_some() { 18.0 } else { 0.0 } + 18.0)
+        .map(|(l, ic)| if ic.is_some() { 36.0 } else { ui.painter().layout_no_wrap(l.to_string(), font.clone(), TEXT).size().x + 18.0 })
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 28.0), Sense::hover());
@@ -499,12 +500,13 @@ pub fn segmented(ui: &mut Ui, options: &[(&str, Option<Icon>)], selected: usize)
             ui.painter().rect_filled(r, 5.0, HOVER);
         }
         let col = if sel { TEXT } else { TEXT_WEAK };
-        let mut tx = r.left() + 9.0;
-        if let Some(ic) = icon {
-            paint_icon_at(ui.painter(), Rect::from_center_size(egui::pos2(tx + 6.0, r.center().y), egui::vec2(12.0, 12.0)), *ic, col);
-            tx += 18.0;
-        }
-        ui.painter().text(egui::pos2(tx, r.center().y), egui::Align2::LEFT_CENTER, *label, font.clone(), col);
+        let resp = if let Some(ic) = icon {
+            paint_icon_at(ui.painter(), Rect::from_center_size(r.center(), egui::vec2(12.0, 12.0)), *ic, col);
+            resp.on_hover_text(*label)
+        } else {
+            ui.painter().text(egui::pos2(r.left() + 9.0, r.center().y), egui::Align2::LEFT_CENTER, *label, font.clone(), col);
+            resp
+        };
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -565,6 +567,11 @@ pub fn paint_icon_at(p: &Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Plus => {
             p.line_segment([at(0.5, 0.08), at(0.5, 0.92)], s);
             p.line_segment([at(0.08, 0.5), at(0.92, 0.5)], s);
+        }
+        Icon::Back => {
+            p.line_segment([at(0.05, 0.5), at(0.95, 0.5)], s);
+            p.line_segment([at(0.05, 0.5), at(0.42, 0.13)], s);
+            p.line_segment([at(0.05, 0.5), at(0.42, 0.87)], s);
         }
         Icon::Close => {
             p.line_segment([at(0.15, 0.15), at(0.85, 0.85)], s);

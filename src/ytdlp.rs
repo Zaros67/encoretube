@@ -173,10 +173,11 @@ impl Ytdlp {
     fn run(&self, mut c: Command) -> Result<String, String> {
         // Copie de cookies.txt donnée à yt-dlp (voir `cookies_copy`)
         let copy = c.get_args().skip_while(|a| *a != "--cookies").nth(1).map(PathBuf::from);
+        let before = copy.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         let out = c.output();
         if let Some(copy) = copy {
             // Cookies renouvelés par Google pendant l'appel : repris dans l'original
-            crate::cookies::merge_from_copy(&self.cookies, &copy);
+            crate::cookies::merge_from_copy(&self.cookies, &copy, &before);
             let _ = std::fs::remove_file(&copy);
         }
         let out = out.map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
@@ -239,7 +240,7 @@ impl Ytdlp {
             std::fs::read_to_string(self.blocked_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         map.insert(id.to_string(), alt.to_string());
         if let Ok(s) = serde_json::to_string_pretty(&map) {
-            let _ = std::fs::write(self.blocked_path(), s);
+            crate::config::write_atomic(&self.blocked_path(), &s);
         }
     }
 

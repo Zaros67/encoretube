@@ -12,3 +12,11 @@ history.json
 crash.txt
 blocked.json
 /dist
+
+# Systeme d agents Claude (local)
+CLAUDE.md
+REPRISE.md
+.claude/
+claude-live/
+claude-outils/
+*.pre-*
