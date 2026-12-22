@@ -1,3 +1,7 @@
+## v1.0.8 (2026-12-22)
+
+- Télécommande Kestrel : le volume d'EncoreTube se règle aussi depuis le panneau.
+
 ## v1.0.7 (2026-12-22)
 
 - Connexion : la session YouTube se rafraîchit toute seule, au démarrage et quand YouTube la refuse.

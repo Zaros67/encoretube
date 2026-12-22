@@ -266,9 +266,10 @@ enum Job {
     UpdateFound(Result<Option<update::UpdateInfo>, String>),
     UpdateInstalled(Result<(), String>),
     Lyrics(String, Result<Option<(String, String)>, String>),
-    /// J'aime et fondu changés depuis la télécommande (déjà appliqués, l'interface se met à jour)
+    /// J'aime, fondu et volume changés depuis la télécommande (déjà appliqués, l'interface se met à jour)
     RemoteLiked(String, bool),
     RemoteCrossfade(f32),
+    RemoteVolume(f32),
 }
 
 /// D'où vient la liste affichée (pour la recharger ou la garder en mémoire)
@@ -480,7 +481,7 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             remote::Remote::spawn(tx.clone(), job_tx.clone(), shared.clone(), api.clone(), yt.clone(), move || ctx.request_repaint())
         };
-        remote.sync(&cfg.playlists, cfg.crossfade_secs);
+        remote.sync(&cfg.playlists, cfg.crossfade_secs, cfg.volume);
         let mut app = Self {
             cfg,
             yt,
@@ -838,6 +839,7 @@ impl App {
                     self.cfg.crossfade_secs = s;
                     self.cfg.save();
                 }
+                Job::RemoteVolume(v) => self.cfg.volume = v, // la télécommande l'écrit elle-même
                 Job::ExtensionCookies(new) => {
                     // Peut-être un autre compte
                     self.lists.clear();
@@ -1198,6 +1200,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        (self.cfg.crossfade_secs, self.cfg.volume) = self.remote.levels();
         self.cfg.save();
         let (done_tx, done_rx) = channel();
         let _ = self.tx.send(Cmd::Quit(done_tx));
@@ -1212,7 +1215,7 @@ impl eframe::App for App {
         } else {
             self.poll_jobs();
         }
-        self.remote.sync(&self.cfg.playlists, self.cfg.crossfade_secs);
+        self.remote.sync(&self.cfg.playlists, self.cfg.crossfade_secs, self.cfg.volume);
         if std::mem::take(&mut self.hide_on_start) && self._tray.is_some() {
             if let Some(h) = self.hwnd {
                 hide_window(h);

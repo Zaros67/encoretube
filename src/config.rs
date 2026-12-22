@@ -235,14 +235,14 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> bool {
     res.is_ok()
 }
 
-/// Durée du fondu changée depuis la télécommande : écrite tout de suite, car l'interface
+/// Réglage changé depuis la télécommande (fondu, volume) : écrit ici, car l'interface
 /// (qui enregistre d'habitude les réglages) ne tourne pas quand la fenêtre est cachée
-pub fn patch_crossfade(secs: f32) {
+pub fn patch(key: &str, value: f32) {
     if NO_SAVE.load(Ordering::Relaxed) {
         return;
     }
     let Some(mut v) = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return };
-    v["crossfade_secs"] = secs.into();
+    v[key] = value.into();
     if let Ok(s) = serde_json::to_string_pretty(&v) {
         write_atomic(&config_path(), &s);
     }

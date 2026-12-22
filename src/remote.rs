@@ -25,6 +25,9 @@ const MAX_CLIENTS: usize = 3;
 struct Mirror {
     playlists: Vec<(String, String)>,
     crossfade: f32,
+    volume: f32,
+    /// Volume changé d'ici, pas encore écrit sur le disque
+    volume_at: Option<Instant>,
     liked: HashSet<String>,
     /// Dernier message pour le panneau (échec d'une action)
     note: String,
@@ -58,6 +61,7 @@ impl Remote {
                         let me = me.clone();
                         std::thread::spawn(move || {
                             let _ = me.serve(s);
+                            me.keep_volume(Duration::ZERO);
                             me.clients.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -69,12 +73,30 @@ impl Remote {
     }
 
     /// Appelé par l'interface à chaque image : ne copie que ce qui a changé
-    pub fn sync(&self, playlists: &[config::SavedPlaylist], crossfade: f32) {
+    pub fn sync(&self, playlists: &[config::SavedPlaylist], crossfade: f32, volume: f32) {
         let mut m = self.m.lock().unwrap();
         m.crossfade = crossfade;
+        m.volume = volume;
         if m.playlists.len() != playlists.len() || m.playlists.iter().zip(playlists).any(|(a, b)| a.0 != b.name || a.1 != b.url) {
             m.playlists = playlists.iter().map(|p| (p.name.clone(), p.url.clone())).collect();
         }
+    }
+    /// Fondu et volume actuels : à la fermeture, l'interface restée cachée n'a pas forcément vu les derniers
+    pub fn levels(&self) -> (f32, f32) {
+        let m = self.m.lock().unwrap();
+        (m.crossfade, m.volume)
+    }
+    /// Écrit le volume une fois le curseur posé, pas à chaque pas
+    fn keep_volume(&self, calm: Duration) {
+        let v = {
+            let mut m = self.m.lock().unwrap();
+            if !m.volume_at.is_some_and(|t| t.elapsed() >= calm) {
+                return;
+            }
+            m.volume_at = None;
+            m.volume
+        };
+        config::patch("volume", v);
     }
     pub fn set_liked(&self, id: &str, on: bool) {
         let mut m = self.m.lock().unwrap();
@@ -97,7 +119,7 @@ impl Remote {
         json!({
             "id": cur.map(|t| &t.id), "title": cur.map(|t| &t.title), "artist": cur.map(|t| &t.artist),
             "liked": cur.is_some_and(|t| m.liked.contains(&t.id)), "account": self.yt.has_cookies(),
-            "next": next, "crossfade": m.crossfade, "loading": m.loading, "note": m.note,
+            "next": next, "crossfade": m.crossfade, "volume": (m.volume * 100.0).round() as i64, "loading": m.loading, "note": m.note,
             "playlists": m.playlists.iter().map(|(n, u)| json!({ "name": n, "url": u })).collect::<Vec<_>>(),
         })
     }
@@ -136,6 +158,7 @@ impl Remote {
             if !hello {
                 return Ok(()); // rien d'utile en 2 s
             }
+            self.keep_volume(Duration::from_millis(700));
             let st = self.state();
             // Une ligne au moins toutes les 5 s : le panneau sait que la liaison vit
             if st != last || sent.elapsed() > Duration::from_secs(5) {
@@ -179,8 +202,20 @@ impl Remote {
                 let s = ((v["v"].as_f64().unwrap_or(0.0) as f32).clamp(0.0, 12.0) * 2.0).round() / 2.0;
                 self.m.lock().unwrap().crossfade = s;
                 let _ = self.tx.send(Cmd::SetCrossfade(s));
-                config::patch_crossfade(s);
+                config::patch("crossfade_secs", s);
                 let _ = self.jobs.send(Job::RemoteCrossfade(s));
+                (self.wake)();
+            }
+            "volume" => {
+                let Some(p) = v["v"].as_f64() else { return };
+                let x = (p as f32 / 100.0).clamp(0.0, 1.0);
+                {
+                    let mut m = self.m.lock().unwrap();
+                    m.volume = x;
+                    m.volume_at = Some(Instant::now());
+                }
+                let _ = self.tx.send(Cmd::SetVolume(x));
+                let _ = self.jobs.send(Job::RemoteVolume(x));
                 (self.wake)();
             }
             "playlist" => {
