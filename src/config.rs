@@ -180,6 +180,16 @@ impl Config {
     }
 }
 
+/// Durée du fondu changée depuis la télécommande : écrite tout de suite, car l'interface
+/// (qui enregistre d'habitude les réglages) ne tourne pas quand la fenêtre est cachée
+pub fn patch_crossfade(secs: f32) {
+    let Some(mut v) = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return };
+    v["crossfade_secs"] = secs.into();
+    if let Ok(s) = serde_json::to_string_pretty(&v) {
+        let _ = std::fs::write(config_path(), s);
+    }
+}
+
 pub fn today() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0)
 }

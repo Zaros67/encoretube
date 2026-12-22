@@ -12,6 +12,7 @@ mod login;
 mod mini;
 mod notify;
 mod player;
+mod remote;
 mod screens;
 mod single;
 mod stream;
@@ -240,6 +241,9 @@ enum Job {
     UpdateFound(Result<Option<update::UpdateInfo>, String>),
     UpdateInstalled(Result<(), String>),
     Lyrics(String, Result<Option<(String, String)>, String>),
+    /// J'aime et fondu changés depuis la télécommande (déjà appliqués, l'interface se met à jour)
+    RemoteLiked(String, bool),
+    RemoteCrossfade(f32),
 }
 
 struct Background {
@@ -323,6 +327,8 @@ struct App {
     show_lyrics: bool,
     /// Paroles du titre affiché : (id, None = chargement, Some(Ok(None)) = pas de paroles)
     lyrics: Option<(String, Option<LyricsResult>)>,
+    /// Télécommande locale (panneau Kestrel)
+    remote: Arc<remote::Remote>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -410,6 +416,11 @@ impl App {
         let tray = if cfg!(windows) { build_tray(tx.clone(), hwnd, cc.egui_ctx.clone()) } else { None };
 
         let mini_state = mini::Mini::new(shared.clone(), tx.clone());
+        let remote = {
+            let ctx = cc.egui_ctx.clone();
+            remote::Remote::spawn(tx.clone(), job_tx.clone(), shared.clone(), api.clone(), yt.clone(), move || ctx.request_repaint())
+        };
+        remote.sync(&cfg.playlists, cfg.crossfade_secs);
         let mut app = Self {
             cfg,
             yt,
@@ -474,6 +485,7 @@ impl App {
             bpm: Arc::default(),
             show_lyrics: false,
             lyrics: None,
+            remote,
         };
         // Garde le chemin de l'exe à jour dans le démarrage auto (si l'appli a été déplacée)
         if app.cfg.autostart {
@@ -487,6 +499,7 @@ impl App {
                 app.create_for = app.demo.as_ref().and_then(|d| d.queue.first().cloned());
             }
             app.show_lyrics = std::env::var("YTM_LYRICS").is_ok();
+            *app.remote.demo.lock().unwrap() = app.demo.clone();
         } else if !app.yt.has_cookies() {
             app.show_welcome = true;
             // Tout premier lancement : la fenêtre Google s'ouvre d'elle-même après l'intro
@@ -520,24 +533,7 @@ impl App {
     fn open_playlist(&mut self, ctx: &egui::Context, name: &str, url: &str) {
         let url = url.to_string();
         let api = self.api.clone();
-        let connected = self.yt.has_cookies();
-        self.load(ctx, name, move |yt| {
-            // Album / artiste trouvés via l'API : on récupère d'abord leur playlist
-            let url = match url.strip_prefix("ytm:").and_then(|r| r.split_once(':')) {
-                Some((kind, id)) => api.resolve(kind, id)?,
-                None => url,
-            };
-            let Some(id) = ytapi::playlist_id(&url) else { return yt.list(&url, 1000) };
-            // Compte connecté : l'API de YT Music d'abord, comme le site (playlists privées,
-            // titres likés, identifiants récents). Les mix « RD… » restent pour yt-dlp.
-            if !connected || id.starts_with("RD") {
-                return yt.list(&url, 1000).map_err(|e| playlist_error(&id, &e, None));
-            }
-            match api.playlist_tracks(&id, 1000) {
-                Ok(items) => Ok(items),
-                Err(api_err) => yt.list(&url, 1000).map_err(|e| playlist_error(&id, &e, Some(&api_err))),
-            }
-        });
+        self.load(ctx, name, move |yt| playlist_items(&api, yt, &url));
     }
 
     fn poll_jobs(&mut self) {
@@ -564,6 +560,7 @@ impl App {
                         for it in &items {
                             if let Item::Track(t) = it {
                                 self.liked.insert(t.id.clone());
+                                self.remote.set_liked(&t.id, true);
                             }
                         }
                     }
@@ -594,6 +591,7 @@ impl App {
                 Job::Action(Ok(msg)) => self.error = msg,
                 Job::Action(Err(e)) => self.error = e,
                 Job::LikeFailed(id, was_on, e) => {
+                    self.remote.set_liked(&id, !was_on);
                     if was_on { self.liked.remove(&id); } else { self.liked.insert(id); }
                     self.error = e;
                 }
@@ -651,6 +649,13 @@ impl App {
                     self.error = trf("Mise à jour impossible : {}", &[&e]);
                 }
                 Job::LikedIds(ids) => self.liked.extend(ids),
+                Job::RemoteLiked(id, on) => {
+                    if on { self.liked.insert(id); } else { self.liked.remove(&id); }
+                }
+                Job::RemoteCrossfade(s) => {
+                    self.cfg.crossfade_secs = s;
+                    self.cfg.save();
+                }
                 Job::ExtensionCookies(new) => {
                     if new || self.show_welcome {
                         self.on_account_connected();
@@ -683,10 +688,11 @@ impl App {
         }
         // Cœurs pleins dès le départ : on récupère la liste des titres likés
         if self.yt.has_cookies() {
-            let (yt, api, tx) = (self.yt.clone(), self.api.clone(), self.job_tx.clone());
+            let (yt, api, tx, remote) = (self.yt.clone(), self.api.clone(), self.job_tx.clone(), self.remote.clone());
             std::thread::spawn(move || {
                 if let Ok(items) = liked_tracks(&api, &yt) {
-                    let ids = items.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t.id) } else { None }).collect();
+                    let ids: Vec<String> = items.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t.id) } else { None }).collect();
+                    remote.add_liked(&ids);
                     let _ = tx.send(Job::LikedIds(ids));
                 }
             });
@@ -733,6 +739,7 @@ impl App {
         let _ = std::fs::remove_dir_all(dir.join("webview"));
         let _ = std::fs::remove_dir_all(dir.join("cookies-ytdlp"));
         self.liked.clear();
+        self.remote.clear_liked();
         config::log("Compte déconnecté par l'utilisateur");
         self.error = tr("Compte déconnecté.").into();
     }
@@ -857,6 +864,7 @@ impl App {
     fn toggle_like(&mut self, t: &Track) {
         let on = !self.liked.contains(&t.id);
         if on { self.liked.insert(t.id.clone()); } else { self.liked.remove(&t.id); }
+        self.remote.set_liked(&t.id, on);
         let (api, tx, id) = (self.api.clone(), self.job_tx.clone(), t.id.clone());
         std::thread::spawn(move || {
             if let Err(e) = api.like(&id, on) {
@@ -1021,6 +1029,7 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs();
+        self.remote.sync(&self.cfg.playlists, self.cfg.crossfade_secs);
         if std::mem::take(&mut self.hide_on_start) && self._tray.is_some() {
             if let Some(h) = self.hwnd {
                 hide_window(h);
@@ -1158,6 +1167,25 @@ fn playlist_error(id: &str, ytdlp_err: &str, api_err: Option<&str>) -> String {
         tr("Playlist introuvable : si elle est privée, connecte ton compte pour l'ouvrir.").to_string()
     } else {
         trf("Playlist introuvable : elle a peut-être été supprimée ou rendue privée par son auteur ({}).", &[api_err.unwrap_or(ytdlp_err)])
+    }
+}
+
+/// Titres d'une playlist, d'un album ou d'un artiste
+fn playlist_items(api: &ytapi::YtApi, yt: &ytdlp::Ytdlp, url: &str) -> Result<Vec<Item>, String> {
+    // Album / artiste trouvés via l'API : on récupère d'abord leur playlist
+    let url = match url.strip_prefix("ytm:").and_then(|r| r.split_once(':')) {
+        Some((kind, id)) => api.resolve(kind, id)?,
+        None => url.to_string(),
+    };
+    let Some(id) = ytapi::playlist_id(&url) else { return yt.list(&url, 1000) };
+    // Compte connecté : l'API de YT Music d'abord, comme le site (playlists privées,
+    // titres likés, identifiants récents). Les mix « RD… » restent pour yt-dlp.
+    if !yt.has_cookies() || id.starts_with("RD") {
+        return yt.list(&url, 1000).map_err(|e| playlist_error(&id, &e, None));
+    }
+    match api.playlist_tracks(&id, 1000) {
+        Ok(items) => Ok(items),
+        Err(api_err) => yt.list(&url, 1000).map_err(|e| playlist_error(&id, &e, Some(&api_err))),
     }
 }
 
