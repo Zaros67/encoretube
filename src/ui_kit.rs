@@ -20,6 +20,7 @@ pub const TEXT_FAINT: Color32 = Color32::from_rgb(125, 129, 138);
 /// Couleurs de la marque (celles de l'icône « Note aurore »)
 pub const PINK: Color32 = Color32::from_rgb(255, 92, 154);
 pub const VIOLET: Color32 = Color32::from_rgb(139, 124, 246);
+#[allow(dead_code)] // couleur de la marque, plus utilisée depuis le retrait des tuiles de l'accueil
 pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 /// Couleurs des playlists (comme les projets de Linear)
 const PALETTE: [Color32; 7] = [
@@ -150,6 +151,23 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
+/// Un pas de transition de `a` vers `b` : chaque composante avance d'au moins 1, donc on arrive
+/// exactement sur `b` (un simple mélange arrondi reste bloqué à 3 d'écart)
+pub fn approach(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| {
+        let d = y as f32 - x as f32;
+        let step = d * t.clamp(0.0, 1.0);
+        let step = if d != 0.0 && step.abs() < 1.0 { d.signum() } else { step.round() };
+        (x as f32 + step) as u8
+    };
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Vrai si du texte sombre se lit mieux que du blanc sur cette couleur
+fn is_light(c: Color32) -> bool {
+    0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32 > 165.0
+}
+
 /// Pilule en dégradé horizontal (boutons, barres)
 pub fn gradient_pill(p: &Painter, rect: Rect, c1: Color32, c2: Color32) {
     let r = rect.height() / 2.0;
@@ -200,6 +218,7 @@ pub enum Icon {
     Mini,
     Moon,
     Back,
+    Note,
 }
 
 // ---------------------------------------------------------------- Polices
@@ -337,7 +356,74 @@ pub fn truncated(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width:
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
+/// Comme `truncated`, avec la plage d'octets `hl` en gras (ignorée si elle ne tombe pas sur des caractères entiers)
+pub fn truncated_hl(ui: &Ui, text: &str, hl: Option<(usize, usize)>, size: f32, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let Some((a, b)) = hl.filter(|&(a, b)| a < b && text.is_char_boundary(a) && text.is_char_boundary(b)) else {
+        return truncated(ui, text, regular(size), color, width);
+    };
+    let mut job = egui::text::LayoutJob { break_on_newline: false, ..Default::default() };
+    for (part, font) in [(&text[..a], regular(size)), (&text[a..b], bold(size)), (&text[b..], regular(size))] {
+        job.append(part, 0.0, egui::TextFormat::simple(font, color));
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.0));
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Début et fin (en octets de `text`) de la première occurrence de `query`, sans tenir compte de la casse.
+/// On compare caractère par caractère : une minuscule peut ne pas avoir la longueur de sa majuscule.
+pub fn find_ci(text: &str, query: &str) -> Option<(usize, usize)> {
+    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if q.is_empty() {
+        return None;
+    }
+    text.char_indices().find_map(|(start, _)| {
+        let mut qi = 0;
+        for (off, ch) in text[start..].char_indices() {
+            for lc in ch.to_lowercase() {
+                if qi < q.len() && q.get(qi) != Some(&lc) {
+                    return None;
+                }
+                qi += 1;
+            }
+            if qi >= q.len() {
+                return Some((start, start + off + ch.len_utf8()));
+            }
+        }
+        None
+    })
+}
+
 // ---------------------------------------------------------------- Widgets
+
+/// Bouton d'un panneau (file, paroles, mini-lecteur) : icône en accent sur fond teinté quand il est ouvert
+pub fn icon_toggle(ui: &mut Ui, icon: Icon, size: f32, on: bool) -> Response {
+    let (id, rect) = ui.allocate_space(egui::vec2(size, size));
+    let resp = ui.interact(rect.expand(((HIT - size) / 2.0).max(0.0)), id, Sense::click());
+    if on {
+        ui.painter().rect_filled(rect, 6.0, selected_fill());
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, HOVER);
+    }
+    let col = if on { accent() } else if resp.hovered() { TEXT } else { TEXT_2 };
+    paint_icon_at(ui.painter(), rect.shrink(size * 0.29), icon, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Filet vertical entre deux groupes de commandes
+pub fn vsep(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, BORDER_STRONG);
+}
+
+/// Pastille cliquable (sommaire des Réglages)
+pub fn chip(ui: &mut Ui, label: &str) -> Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), regular(12.0), TEXT_2);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 22.0, 26.0), Sense::click());
+    let hov = resp.hovered();
+    ui.painter().rect(rect, 13.0, if hov { HOVER } else { panel_fill() }, Stroke::new(1.0, if hov { BORDER_STRONG } else { BORDER }), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, if hov { TEXT } else { TEXT_2 });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 
 /// Élément de navigation de la barre latérale
 pub fn nav_item(ui: &mut Ui, label: &str, icon: Option<Icon>, selected: bool) -> Response {
@@ -376,20 +462,24 @@ pub fn nav_item_tinted(ui: &mut Ui, label: &str, icon: Option<Icon>, selected: b
 pub fn button(ui: &mut Ui, label: &str, icon: Option<Icon>, primary: bool) -> Response {
     let th = theme();
     let grad = primary && th.colorful;
-    let text_col = if grad { Color32::WHITE } else if primary { Color32::from_rgb(12, 12, 14) } else { TEXT };
+    // Dégradé clair (pochette jaune, verte, cyan…) : texte sombre, sinon blanc
+    let dark = Color32::from_rgb(12, 12, 14);
+    let text_col = if grad { if is_light(mix(th.g1, th.g2, 0.5)) { dark } else { Color32::WHITE } } else if primary { dark } else { TEXT };
     let galley = ui.painter().layout_no_wrap(label.to_string(), bold(12.5), text_col);
     let icon_w = if icon.is_none() { 0.0 } else if label.is_empty() { 12.0 } else { 20.0 };
     let size = egui::vec2(galley.size().x + icon_w + 24.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     let h = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
     if grad {
-        let k = if h { 0.15 } else { 0.0 };
-        gradient_pill(p, rect, mix(th.g1, Color32::WHITE, k), mix(th.g2, Color32::WHITE, k));
+        // Appuyé : assombri ; survolé : éclairci
+        let (to, k) = if down { (Color32::BLACK, 0.18) } else if h { (Color32::WHITE, 0.15) } else { (Color32::WHITE, 0.0) };
+        gradient_pill(p, rect, mix(th.g1, to, k), mix(th.g2, to, k));
     } else if primary {
-        p.rect_filled(rect, 15.0, if h { Color32::from_rgb(225, 226, 230) } else { TEXT });
+        p.rect_filled(rect, 15.0, if down { Color32::from_rgb(198, 199, 205) } else if h { Color32::from_rgb(225, 226, 230) } else { TEXT });
     } else {
-        p.rect(rect, 6.0, if h { HOVER } else { SURFACE_2 }, Stroke::new(1.0, if h { BORDER_STRONG } else { BORDER }), egui::StrokeKind::Inside);
+        p.rect(rect, 6.0, if down { SELECTED } else if h { HOVER } else { SURFACE_2 }, Stroke::new(1.0, if h { BORDER_STRONG } else { BORDER }), egui::StrokeKind::Inside);
     }
     let mut x = rect.left() + 12.0;
     if let Some(ic) = icon {
@@ -400,11 +490,20 @@ pub fn button(ui: &mut Ui, label: &str, icon: Option<Icon>, primary: bool) -> Re
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Bouton icône seul (rond au survol)
+/// Bouton grisé et inactif quand `enabled` est faux (action déjà en cours)
+pub fn button_if(ui: &mut Ui, enabled: bool, label: &str, icon: Option<Icon>, primary: bool) -> Response {
+    ui.add_enabled_ui(enabled, |ui| button(ui, label, icon, primary)).inner
+}
+
+/// Côté minimal de la zone cliquable d'un bouton icône
+const HIT: f32 = 28.0;
+
+/// Bouton icône seul (rond au survol). Zone cliquable d'au moins 28 px, dessin inchangé
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    let (id, rect) = ui.allocate_space(egui::vec2(size, size));
+    let resp = ui.interact(rect.expand(((HIT - size) / 2.0).max(0.0)), id, Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, HOVER);
+        ui.painter().rect_filled(rect, 6.0, if resp.is_pointer_button_down_on() { SELECTED } else { HOVER });
     }
     let col = if resp.hovered() && color == TEXT_WEAK { TEXT } else { color };
     paint_icon_at(ui.painter(), rect.shrink(size * 0.29), icon, col);
@@ -413,7 +512,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Respon
 
 pub fn play_button(ui: &mut Ui, playing: bool, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
-    let fill = if resp.hovered() { Color32::from_rgb(225, 226, 230) } else { TEXT };
+    let fill = if resp.is_pointer_button_down_on() { Color32::from_rgb(198, 199, 205) } else if resp.hovered() { Color32::from_rgb(225, 226, 230) } else { TEXT };
     ui.painter().circle_filled(rect.center(), size / 2.0, fill);
     let inner = rect.shrink(size * 0.32);
     let inner = if playing { inner } else { inner.translate(egui::vec2(size * 0.03, 0.0)) };
@@ -437,7 +536,9 @@ pub fn slider_bar(ui: &mut Ui, frac: f32, width: f32, fill: Color32) -> (Respons
 }
 
 fn slider_impl(ui: &mut Ui, frac: f32, width: f32, fill: Color32, fill2: Option<Color32>) -> (Response, f32) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width.max(20.0), 14.0), Sense::click_and_drag());
+    // Zone de saisie de 22 px de haut autour d'une barre dessinée sur 14 px
+    let (id, rect) = ui.allocate_space(egui::vec2(width.max(20.0), 14.0));
+    let resp = ui.interact(rect.expand2(egui::vec2(0.0, 4.0)), id, Sense::click_and_drag());
     let active = resp.hovered() || resp.dragged();
     let rail = Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0));
     let mut value = frac.clamp(0.0, 1.0);
@@ -515,19 +616,40 @@ pub fn segmented(ui: &mut Ui, options: &[(&str, Option<Icon>)], selected: usize)
     clicked
 }
 
-/// Ligne de réglage : titre + description à gauche, contrôle à droite
+/// Ligne de réglage : titre + description à gauche, contrôle à droite.
+/// La largeur du contrôle est mesurée (image précédente) ; s'il ne reste pas 200 px au texte, le contrôle passe dessous
 pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    let id = ui.scope_id().with(("setting-row", title));
+    let ctrl_w = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(220.0);
+    let text_w = ui.available_width() - ctrl_w - 12.0;
+    let stacked = text_w < 200.0;
+    let text = |ui: &mut Ui, w: f32| {
         ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 220.0).max(200.0));
+            ui.set_max_width(w);
             ui.label(egui::RichText::new(title).color(TEXT));
             if !desc.is_empty() {
                 ui.add(egui::Label::new(egui::RichText::new(desc).size(12.0).color(TEXT_WEAK)).wrap());
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
+    };
+    let rtl = egui::Layout::right_to_left(egui::Align::Center);
+    let used = if stacked {
+        text(ui, ui.available_width());
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), rtl, control).response.rect.width()
+    } else {
+        ui.horizontal(|ui| {
+            text(ui, text_w);
+            ui.with_layout(rtl, control).response.rect.width()
+        })
+        .inner
+    };
+    // Borné : une mesure aberrante ne peut pas écraser le texte
+    let used = used.clamp(40.0, 420.0);
+    if (used - ctrl_w).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, used));
+        ui.ctx().request_repaint();
+    }
     ui.add_space(8.0);
 }
 
@@ -722,13 +844,52 @@ pub fn paint_icon_at(p: &Painter, r: Rect, icon: Icon, c: Color32) {
                 s,
             ));
         }
+        Icon::Note => {
+            // Note de musique fixe (pochette pas encore chargée)
+            p.circle_filled(at(0.34, 0.78), r.width() * 0.17, c);
+            p.line_segment([at(0.5, 0.78), at(0.5, 0.1)], s);
+            p.line_segment([at(0.5, 0.1), at(0.8, 0.3)], s);
+        }
         Icon::Bars => {
-            // Égaliseur animé (titre en cours)
+            // Égaliseur animé : réservé au titre en cours
             let t = p.ctx().input(|i| i.time) as f32;
             for (k, x) in [0.15, 0.5, 0.85].iter().enumerate() {
                 let h = 0.35 + 0.6 * (0.5 + 0.5 * (t * 5.0 + k as f32 * 1.7).sin());
                 p.rect_filled(Rect::from_min_max(at(x - 0.12, 1.0 - h), at(x + 0.12, 1.0)), 1.0, c);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La transition de couleur atteint exactement la cible, puis ne bouge plus
+    #[test]
+    fn approach_converges() {
+        let pairs = [
+            (VIOLET, PINK),
+            (PINK, CYAN),
+            (Color32::from_rgb(0, 0, 0), Color32::from_rgb(255, 255, 255)),
+            (Color32::from_rgb(255, 255, 255), Color32::from_rgb(0, 0, 0)),
+            (Color32::from_rgb(10, 200, 30), Color32::from_rgb(13, 197, 31)),
+            (Color32::from_rgb(1, 2, 3), Color32::from_rgb(1, 2, 3)),
+        ];
+        for (from, to) in pairs {
+            let (mut c, mut steps) = (from, 0);
+            while c != to {
+                c = approach(c, to, 0.14);
+                steps += 1;
+                assert!(steps < 100, "{from:?} -> {to:?} bloqué sur {c:?}");
+            }
+            assert_eq!(approach(c, to, 0.14), to);
+        }
+    }
+
+    #[test]
+    fn dark_text_on_light_gradient() {
+        assert!(is_light(Color32::from_rgb(246, 246, 90)));
+        assert!(!is_light(VIOLET) && !is_light(PINK));
     }
 }

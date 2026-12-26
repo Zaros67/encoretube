@@ -175,6 +175,10 @@ struct Deck {
     fx: Arc<crate::fx::FxCtrl>,
     /// Vitesse de lecture (≠ 1 pendant un enchaînement calé, puis revient à 1)
     speed: f32,
+    /// Lu depuis le flux du téléchargement : pas de saut possible dans cette source
+    stream: bool,
+    /// Fin musicale annulée par un saut dans la fin du titre (une analyse refaite ne la remet pas)
+    outro_off: bool,
 }
 
 struct Fade {
@@ -182,6 +186,7 @@ struct Fade {
     start: Instant,
     len: f64,
     id: String,
+    /// Gain du titre × son volume au moment où il a commencé à sortir (titre encore en entrée)
     gain: f32,
     fx: Arc<crate::fx::FxCtrl>,
     style: u8,
@@ -207,6 +212,11 @@ const MAX_TEMPO_GAP: f32 = 0.06;
 /// Rapport de tempo ramené près de 1 (un titre à 70 BPM se cale sur un titre à 140)
 fn tempo_ratio(out_bpm: f32, in_bpm: f32) -> f32 {
     let mut r = out_bpm / in_bpm;
+    // Tempo à 0, négatif ou NaN (analyse abîmée sur le disque) : rapport hors plage, donc
+    // jamais de calage, et surtout pas de boucle sans fin ci-dessous
+    if !(r.is_finite() && r > 0.0) {
+        return f32::MAX;
+    }
     while r > 1.41 {
         r /= 2.0;
     }
@@ -214,6 +224,23 @@ fn tempo_ratio(out_bpm: f32, in_bpm: f32) -> f32 {
         r *= 2.0;
     }
     r
+}
+
+/// Durée à partir de secondes venues du disque ou d'une commande : négatif, NaN ou infini
+/// donnent 0 au lieu d'une panique
+fn to_dur(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs).unwrap_or_default()
+}
+
+/// Durée d'un fondu simple : ce qu'il reste du titre, entre 0,5 s et `len`. Fondu réglé sous
+/// 0,5 s : `len` tel quel (un `clamp(0.5, len)` paniquerait).
+fn fade_len(left: f64, len: f64) -> f64 {
+    if len >= 0.5 { left.clamp(0.5, len) } else { len }
+}
+
+/// Durée de fondu utilisable (réglage relu du disque)
+fn sane_fade(c: f32) -> f32 {
+    if c.is_finite() { c.max(0.0) } else { 0.0 }
 }
 
 /// Réponse de yt-dlp sans fichier audio m4a : direct, ou titre normal sans format lisible
@@ -229,8 +256,40 @@ fn is_blocked(e: &str, duration: Option<f64>) -> bool {
     !is_live(e, duration) && (e.contains("unavailable") || e.contains("not available"))
 }
 
+/// Audio d'un titre : hors ligne, cache ou téléchargement. Titre bloqué : on cherche la
+/// même version du même artiste sur YouTube Music. `meta` : (titre, artiste, durée)
+pub fn fetch_track(yt: &Ytdlp, api: &crate::ytapi::YtApi, id: &str, meta: Option<(&str, &str, Option<f64>)>) -> Result<PathBuf, String> {
+    if let Some(p) = yt.offline.path(id) {
+        return Ok(p);
+    }
+    // Titre déjà connu comme bloqué : directement sa version de remplacement
+    let mut r = match yt.known_alternative(id) {
+        Some(alt) => yt.download_as(id, &alt),
+        None => yt.download(id),
+    };
+    if let (Err(e), Some((title, artist, duration))) = (&r, meta) {
+        if is_blocked(e, duration) {
+            crate::config::log(&format!("{id} indisponible, recherche d'une autre version de « {title} »"));
+            let first = artist.split([',', '&']).next().unwrap_or_default().trim();
+            let query = format!("{title} {first}");
+            // API YouTube Music (avec les artistes), sinon la recherche de yt-dlp
+            let found = api.search_songs(&query).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+                yt.search(&query, "songs")
+                    .map(|v| v.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None }).collect())
+                    .unwrap_or_default()
+            });
+            if let Ok(p) = yt.download_alternative(id, title, artist, &found) {
+                r = Ok(p);
+            }
+        }
+    }
+    r
+}
+
 enum Event {
     Downloaded(String, Result<(PathBuf, Analysis), String>),
+    /// Analyse d'une ancienne version refaite (le titre était déjà prêt)
+    Analyzed(String, Analysis),
     Radio(String, Result<Vec<Item>, String>),
 }
 
@@ -248,7 +307,8 @@ struct Engine {
     fade_in: Option<(Instant, f64)>,
     /// Style de la transition en cours (titre entrant)
     fade_style: u8,
-    /// Prochaine transition automatique : style, position de départ dans le titre entrant, vitesse
+    /// Prochaine transition automatique : style, calage, vitesse. Calage : position du titre
+    /// entrant = cette valeur + position du titre sortant × vitesse (relue au dernier moment)
     next_mix: Option<(u8, Option<f64>, f32)>,
     automix: Automix,
     shuffled: bool,
@@ -264,11 +324,20 @@ struct Engine {
     ready: HashMap<String, (PathBuf, Analysis)>,
     pending: HashSet<String>,
     want_play: Option<(usize, f64)>,
+    /// Titres retirés sur un refus Premium : remis en place si les refus continuent
+    premium_removed: Vec<(usize, Track)>,
+    /// Premier titre attendu refusé (Premium) : la lecture y revient si les refus continuent
+    premium_wanted: Option<String>,
     paused: bool,
+    /// Pause mise toute seule en fin de file : Lecture relance au lieu de ne rien faire
+    at_end: bool,
     radio_loading: bool,
+    /// Titre de départ de la dernière radio demandée : seule sa réponse compte
+    radio_seed: Option<String>,
     status: String,
     status_at: Instant,
     last_sig: u64,
+    last_paint: Instant,
     queue_dirty: bool,
 
     volume: f32,
@@ -338,13 +407,18 @@ impl Engine {
             ready: HashMap::new(),
             pending: HashSet::new(),
             want_play: None,
+            premium_removed: Vec::new(),
+            premium_wanted: None,
             paused: false,
+            at_end: false,
             radio_loading: false,
+            radio_seed: None,
             status: String::new(),
             status_at: Instant::now(),
             last_sig: 0,
+            last_paint: Instant::now(),
             queue_dirty: true,
-            volume: s.volume,
+            volume: if s.volume.is_finite() { s.volume.clamp(0.0, 1.0) } else { 0.5 },
             ratio_volume: s.ratio_volume,
             trim_silence: s.trim_silence,
             cache_mb: s.cache_mb,
@@ -362,7 +436,7 @@ impl Engine {
             saved_sig: 0,
             sink_id: default_device_id(),
             last_dev_check: Instant::now(),
-            crossfade: s.crossfade,
+            crossfade: sane_fade(s.crossfade),
             end_mode: s.end_mode,
             media,
             discord: None,
@@ -385,7 +459,9 @@ impl Engine {
             self.handle(cmd);
         }
         loop {
-            match rx.recv_timeout(Duration::from_millis(40)) {
+            // Pendant un fondu, le volume suit sa courbe toutes les 10 ms (sinon : marches audibles)
+            let wait = if self.fade_in.is_some() || !self.fading_out.is_empty() { 10 } else { 40 };
+            match rx.recv_timeout(Duration::from_millis(wait)) {
                 Ok(cmd) => self.handle(cmd),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return,
@@ -425,27 +501,50 @@ impl Engine {
         for f in self.fading_out.drain(..) {
             f.player.stop();
         }
-        if let Some(d) = self.current.take() {
-            let pos = Duration::from_secs_f64(d.fx.pos());
-            let path = self.ready.get(&d.track.id).map(|(p, _)| p.clone());
-            d.player.stop();
-            let source = path.and_then(|p| std::fs::File::open(p).ok()).and_then(|f| Decoder::try_from(f).ok());
-            if let Some(source) = source {
-                let player = Player::connect_new(sink.mixer());
-                player.set_volume(self.gain() * d.gain);
-                player.append(crate::fx::FxSource::new(source, d.fx.clone()));
-                d.fx.reset();
-                d.fx.set_rate(d.speed);
-                let _ = player.try_seek(pos);
-                if self.paused {
-                    player.pause();
-                }
-                self.fade_in = None;
-                self.current = Some(Deck { player, ..d });
-            }
-        }
         self.sink = sink;
         self.sink_id = id;
+        self.fade_in = None;
+        let Some(pos) = self.current.as_ref().map(|d| d.fx.pos()) else { return };
+        if self.reopen(to_dur(pos)) {
+            self.apply_volume();
+        } else if let Some(d) = self.current.take() {
+            // Fichier pas lisible tout de suite (titre en flux, encore en téléchargement) :
+            // la lecture reprend à la même position dès qu'il est prêt
+            d.player.stop();
+            if let (None, Some(i)) = (self.want_play, self.index) {
+                crate::config::log("Sortie audio changée pendant un titre en flux : reprise dès que le fichier est prêt");
+                self.resume_seek = Some(pos);
+                self.start_paused = self.paused;
+                self.want_play = Some((i, 0.0));
+            }
+        }
+    }
+
+    /// Rouvre le titre en cours depuis son fichier complet, à la position voulue, sur la sortie
+    /// actuelle (source en flux où l'on ne peut pas se déplacer, ou nouvelle sortie audio).
+    /// Faux si le fichier n'est pas (encore) lisible : rien n'est alors changé.
+    fn reopen(&mut self, pos: Duration) -> bool {
+        let Some(d) = self.current.as_mut() else { return false };
+        let source = self.ready.get(&d.track.id).and_then(|(p, _)| std::fs::File::open(p).ok()).and_then(|f| Decoder::try_from(f).ok());
+        let Some(source) = source else { return false };
+        // Réglages neufs : l'ancienne source, encore lue quelques ms, n'écrit plus la position
+        let fx = crate::fx::FxCtrl::new();
+        fx.set_rate(d.speed);
+        let mut source = crate::fx::FxSource::new(source, fx.clone());
+        if source.try_seek(pos).is_err() {
+            return false;
+        }
+        let player = Player::connect_new(self.sink.mixer());
+        player.set_volume(d.player.volume());
+        if self.paused {
+            player.pause();
+        }
+        player.append(source);
+        d.player.stop();
+        d.player = player;
+        d.fx = fx;
+        d.stream = false;
+        true
     }
 
     fn player_empty(&self) -> bool {
@@ -494,6 +593,14 @@ impl Engine {
     // ---------- Commandes ----------
 
     fn handle(&mut self, cmd: Cmd) {
+        // Relance par l'utilisateur après des refus Premium
+        if matches!(cmd, Cmd::PlayList(..) | Cmd::Radio(_) | Cmd::JumpTo(_) | Cmd::Next | Cmd::Prev | Cmd::Play) || (self.paused && matches!(cmd, Cmd::TogglePause)) {
+            self.yt.premium_retry();
+            self.premium_wanted = None;
+        }
+        if matches!(cmd, Cmd::PlayList(..) | Cmd::Radio(_)) {
+            self.premium_removed.clear();
+        }
         match cmd {
             Cmd::PlayList(tracks, i) => {
                 self.queue = tracks;
@@ -501,6 +608,7 @@ impl Engine {
                 self.smart_done = None;
                 self.queue_dirty = true;
                 self.radio_loading = false;
+                self.radio_seed = None;
                 self.request(i, MANUAL_FADE);
             }
             Cmd::Enqueue(t) => {
@@ -524,9 +632,9 @@ impl Engine {
                 if from < len && to < len && from != to {
                     let t = self.queue.remove(from);
                     self.queue.insert(to, t);
-                    // Le titre en cours garde sa place dans la lecture
-                    if let Some(cur) = self.index {
-                        self.index = Some(if cur == from {
+                    // Le titre en cours et le titre attendu gardent leur place dans la lecture
+                    let moved = |cur: usize| {
+                        if cur == from {
                             to
                         } else if from < cur && to >= cur {
                             cur - 1
@@ -534,8 +642,10 @@ impl Engine {
                             cur + 1
                         } else {
                             cur
-                        });
-                    }
+                        }
+                    };
+                    self.index = self.index.map(moved);
+                    self.want_play = self.want_play.map(|(w, f)| (moved(w), f));
                     self.queue_dirty = true;
                 }
             }
@@ -548,6 +658,12 @@ impl Engine {
                             self.index = Some(cur - 1);
                         }
                     }
+                    // Le titre attendu suit ; retiré lui-même, il n'est plus attendu
+                    self.want_play = match self.want_play {
+                        Some((w, _)) if w == i => None,
+                        Some((w, f)) if w > i => Some((w - 1, f)),
+                        other => other,
+                    };
                 }
             }
             Cmd::TogglePause => {
@@ -573,14 +689,12 @@ impl Engine {
             }
             Cmd::Seek(s) => self.seek(s),
             Cmd::SetVolume(v) => {
-                self.volume = v.clamp(0.0, 1.0);
-                if self.fade_in.is_none() {
-                    if let Some(d) = &self.current {
-                        d.player.set_volume(self.gain() * d.gain);
-                    }
+                if v.is_finite() {
+                    self.volume = v.clamp(0.0, 1.0);
                 }
+                self.apply_volume();
             }
-            Cmd::SetCrossfade(c) => self.crossfade = c.max(0.0),
+            Cmd::SetCrossfade(c) => self.crossfade = sane_fade(c),
             Cmd::Quit(done) => {
                 self.save_state();
                 let _ = done.send(());
@@ -598,14 +712,12 @@ impl Engine {
                 self.shuffled = false;
                 self.smart_done = None;
                 self.request(0, MANUAL_FADE);
-                // Les titres de la radio arrivent pendant que le premier démarre
-                if !self.radio_loading && self.yt.cooldown_left().is_none() {
-                    self.radio_loading = true;
-                    let (yt, tx) = (self.yt.clone(), self.ev_tx.clone());
-                    std::thread::spawn(move || {
-                        let r = yt.radio(&seed);
-                        let _ = tx.send(Event::Radio(seed, r));
-                    });
+                // Les titres de la radio arrivent pendant que le premier démarre. Une radio
+                // demandée juste avant n'est plus attendue : sa réponse sera ignorée.
+                self.radio_loading = false;
+                self.radio_seed = None;
+                if self.yt.cooldown_left().is_none() {
+                    self.fetch_radio(seed);
                 }
             }
             Cmd::Sleep(m) => {
@@ -658,6 +770,17 @@ impl Engine {
         self.ensure_download(&id);
     }
 
+    /// Demande la radio de `seed` ; seule la réponse à la dernière demande sera prise
+    fn fetch_radio(&mut self, seed: String) {
+        self.radio_loading = true;
+        self.radio_seed = Some(seed.clone());
+        let (yt, tx) = (self.yt.clone(), self.ev_tx.clone());
+        std::thread::spawn(move || {
+            let r = yt.radio(&seed);
+            let _ = tx.send(Event::Radio(seed, r));
+        });
+    }
+
     fn pause(&mut self) {
         self.paused = true;
         // Termine les fondus en cours pour ne pas reprendre au milieu d'un fondu figé
@@ -667,13 +790,11 @@ impl Engine {
         if self.fade_in.take().is_some() {
             if let Some(d) = &self.current {
                 d.player.set_volume(self.gain() * d.gain);
+                d.fx.reset();
             }
         }
         if let Some(d) = &self.current {
             d.player.pause();
-        }
-        for f in &self.fading_out {
-            f.player.pause();
         }
         self.update_integrations(false);
     }
@@ -684,15 +805,36 @@ impl Engine {
         if let Some(d) = &self.current {
             d.player.play();
         }
-        for f in &self.fading_out {
-            f.player.play();
+        // Fin de file atteinte : Lecture enchaîne sur un titre ajouté depuis, sinon rejoue le
+        // dernier (et la radio de fin de file a droit à un nouvel essai)
+        if std::mem::take(&mut self.at_end) && self.want_play.is_none() {
+            if let Some(i) = self.index {
+                self.radio_seed = None;
+                self.request(if i + 1 < self.queue.len() { i + 1 } else { i }, 0.0);
+            }
         }
         self.update_integrations(false);
     }
 
     fn seek(&mut self, secs: f64) {
-        if let Some(d) = &self.current {
-            let _ = d.player.try_seek(Duration::from_secs_f64(secs.max(0.0)));
+        let to = to_dur(secs);
+        let done = match self.current.as_ref().map(|d| d.stream) {
+            // Source en flux : aucun saut possible dedans, et on ne fait pas attendre le fil
+            // audio pour rien. Une fois le titre téléchargé, on le rouvre depuis son fichier.
+            Some(true) => !self.streaming && self.reopen(to),
+            Some(false) => self.current.as_ref().is_some_and(|d| d.player.try_seek(to).is_ok()),
+            None => false,
+        };
+        if let Some(d) = self.current.as_mut().filter(|_| done) {
+            // Saut voulu dans la fin du titre : on la laisse écouter, pas d'enchaînement anticipé
+            if d.an.outro.is_some_and(|o| secs >= o) {
+                d.an.outro = None;
+                d.outro_off = true;
+            }
+            // File terminée puis retour en arrière : Lecture reprend au point choisi
+            if !d.player.empty() {
+                self.at_end = false;
+            }
         }
         self.update_integrations(false);
     }
@@ -700,7 +842,13 @@ impl Engine {
     // ---------- Téléchargements ----------
 
     fn ensure_download(&mut self, id: &str) {
-        if !self.yt.is_ready() || self.yt.cooldown_left().is_some() || self.ready.contains_key(id) || self.pending.contains(id) {
+        // Fichier disparu (téléchargement supprimé) : à redemander
+        if self.ready.get(id).is_some_and(|(p, _)| !p.exists()) {
+            self.ready.remove(id);
+        }
+        // Un titre gardé hors ligne ne dépend ni de yt-dlp ni des freins
+        let blocked = self.yt.offline.path(id).is_none() && (!self.yt.is_ready() || self.yt.cooldown_left().is_some() || self.yt.premium_hold());
+        if blocked || self.ready.contains_key(id) || self.pending.contains(id) {
             return;
         }
         self.pending.insert(id.to_string());
@@ -709,41 +857,48 @@ impl Engine {
         let meta = self.queue.iter().find(|t| t.id == id).map(|t| (t.title.clone(), t.artist.clone(), t.duration));
         let (yt, tx, id, api) = (self.yt.clone(), self.ev_tx.clone(), id.to_string(), self.api.clone());
         std::thread::spawn(move || {
-            // Titre déjà connu comme bloqué : directement sa version de remplacement
-            let mut r = match yt.known_alternative(&id) {
-                Some(alt) => yt.download_as(&id, &alt),
-                None => yt.download(&id),
-            };
-            // Version bloquée : on cherche la même version du même artiste sur YouTube Music
-            if let (Err(e), Some((title, artist, duration))) = (&r, &meta) {
-                if is_blocked(e, *duration) {
-                    crate::config::log(&format!("{id} indisponible, recherche d'une autre version de « {title} »"));
-                    let first = artist.split([',', '&']).next().unwrap_or_default().trim();
-                    let query = format!("{title} {first}");
-                    // API YouTube Music (avec les artistes), sinon la recherche de yt-dlp
-                    let found = api.search_songs(&query).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
-                        yt.search(&query, "songs")
-                            .map(|v| v.into_iter().filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None }).collect())
-                            .unwrap_or_default()
-                    });
-                    if let Ok(p) = yt.download_alternative(&id, title, artist, &found) {
-                        r = Ok(p);
-                    }
-                }
-            }
+            // Titre gardé hors ligne : ni réseau, ni attente
+            let turn = yt.offline.path(&id).is_none().then(|| yt.gate.read().unwrap_or_else(|e| e.into_inner()));
+            let r = fetch_track(&yt, &api, &id, meta.as_ref().map(|(t, a, d)| (t.as_str(), a.as_str(), *d)));
+            // Téléchargement fini : le tour est rendu avant l'analyse, qui ne touche pas à YouTube
+            drop(turn);
             done.store(true, std::sync::atomic::Ordering::Relaxed);
-            // Analyse (silences, volume) dans la foulée, hors du fil de lecture
+            // Analyse (silences, volume) dans la foulée, hors du fil de lecture ; titre déjà
+            // en cache : elle est relue au lieu d'être refaite
             let r = r.map(|p| {
-                // Titre déjà en cache : l'analyse est relue au lieu d'être refaite
-                let a = crate::audio_cache::load_analysis(&p).unwrap_or_else(|| {
-                    let a = analysis::analyze(&p);
-                    crate::audio_cache::save_analysis(&p, &a);
-                    a
-                });
+                let a = crate::audio_cache::analysis_of(&p);
                 (p, a)
             });
-            let _ = tx.send(Event::Downloaded(id, r));
+            // Analyse d'une ancienne version : elle sert telle quelle, puis est refaite ici
+            let stale = r.as_ref().ok().filter(|(_, a)| a.version != analysis::VERSION).map(|(p, _)| p.clone());
+            let _ = tx.send(Event::Downloaded(id.clone(), r));
+            if let Some(p) = stale {
+                // Fichier changé entre-temps (retéléchargé) : l'analyse ne vaudrait rien
+                let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+                let before = stamp(&p);
+                // Une à la fois, pour ne pas charger le processeur
+                let _one = crate::audio_cache::analysis_turn();
+                let a = analysis::analyze(&p);
+                // Ratée, ou titre supprimé entre-temps : on n'écrit rien
+                if a.version == analysis::VERSION && before.is_some() && stamp(&p) == before {
+                    crate::audio_cache::save_analysis(&p, &a);
+                    let _ = tx.send(Event::Analyzed(id, a));
+                }
+            }
         });
+    }
+
+    fn premium_message(&self) -> String {
+        if self.yt.has_cookies() {
+            tr("Réservé Premium : reconnecte ton compte ou vérifie l'abonnement").into()
+        } else {
+            tr("Réservé Premium").into()
+        }
+    }
+
+    fn premium_status(&mut self) {
+        self.status_at = Instant::now();
+        self.status = self.premium_message();
     }
 
     fn on_event(&mut self, ev: Event) {
@@ -763,9 +918,23 @@ impl Engine {
                     if let (Some(e), true) = (entry.1.end, self.trim_silence) {
                         d.end = e.min(d.dur.max(e));
                     }
+                    d.an = entry.1;
                     self.streaming = false;
                 }
                 self.ready.insert(id, entry);
+                // Un titre lu du cache ne prouve rien : la liste ne se vide qu'après un vrai succès
+                if !self.yt.premium_refusing() {
+                    self.premium_removed.clear();
+                }
+            }
+            Event::Analyzed(id, a) => {
+                if let Some(d) = self.current.as_mut().filter(|d| d.track.id == id) {
+                    // Fin musicale annulée par un saut dans la fin du titre : elle le reste
+                    d.an = Analysis { outro: a.outro.filter(|_| !d.outro_off), ..a };
+                }
+                if let Some(e) = self.ready.get_mut(&id) {
+                    e.1 = a;
+                }
             }
             Event::Downloaded(id, Err(e)) if e.starts_with(crate::ytdlp::PAUSE) => {
                 // Pause imposée par YouTube : on garde la file, le titre repart tout seul après
@@ -773,11 +942,31 @@ impl Engine {
                 self.status_at = Instant::now();
                 self.status = e.trim_start_matches(crate::ytdlp::PAUSE).to_string();
             }
+            Event::Downloaded(id, Err(e)) if crate::ytdlp::is_premium_only(&e) && self.yt.premium_hold() => {
+                // Refus en série : la session est en cause, pas les titres. On garde la file.
+                self.pending.remove(&id);
+                while let Some((pos, t)) = self.premium_removed.pop() {
+                    let at = pos.max(self.index.map_or(0, |i| i + 1)).min(self.queue.len());
+                    self.queue.insert(at, t);
+                    self.queue_dirty = true;
+                    if let Some((w, _)) = self.want_play.as_mut().filter(|(w, _)| *w > at) {
+                        *w += 1;
+                    }
+                }
+                let wanted = self.premium_wanted.take().and_then(|id| self.queue.iter().position(|t| t.id == id));
+                if let (Some((w, _)), Some(pos)) = (self.want_play.as_mut(), wanted) {
+                    *w = pos;
+                }
+                self.premium_status();
+            }
             Event::Downloaded(id, Err(e)) => {
                 self.pending.remove(&id);
                 let (title, live) = self.queue.iter().find(|t| t.id == id).map(|t| (t.title.clone(), is_live(&e, t.duration))).unwrap_or((id.clone(), false));
                 self.status_at = Instant::now();
-                self.status = if live {
+                let premium = crate::ytdlp::is_premium_only(&e);
+                self.status = if premium {
+                    self.premium_message()
+                } else if live {
                     crate::i18n::trf("« {} » : Direct non pris en charge", &[&title])
                 } else if e.contains(NO_FORMAT) {
                     crate::i18n::trf("« {} » : aucun format audio lisible, titre ignoré.", &[&title])
@@ -790,7 +979,10 @@ impl Engine {
                 if let Some(pos) = self.queue.iter().position(|t| t.id == id) {
                     let waiting = self.want_play.map(|(w, _)| w == pos).unwrap_or(false);
                     if Some(pos) != self.index && !waiting && self.index.map(|c| pos > c).unwrap_or(false) {
-                        self.queue.remove(pos);
+                        let t = self.queue.remove(pos);
+                        if premium {
+                            self.premium_removed.push((pos, t));
+                        }
                         self.queue_dirty = true;
                     }
                 }
@@ -798,6 +990,12 @@ impl Engine {
                 if let Some((i, _)) = self.want_play {
                     if self.queue.get(i).map(|t| t.id == id).unwrap_or(false) {
                         self.want_play = None;
+                        // La position et la pause gardées étaient celles de ce titre
+                        self.resume_seek = None;
+                        self.start_paused = false;
+                        if premium {
+                            self.premium_wanted.get_or_insert(id);
+                        }
                         if i + 1 < self.queue.len() {
                             self.request(i + 1, 0.0);
                         }
@@ -805,6 +1003,10 @@ impl Engine {
                 }
             }
             Event::Radio(seed, res) => {
+                // Radio remplacée depuis (autre radio, autre file) : sa réponse ne compte plus
+                if self.radio_seed.as_deref() != Some(seed.as_str()) {
+                    return;
+                }
                 self.radio_loading = false;
                 match res {
                     Ok(items) => {
@@ -814,6 +1016,11 @@ impl Engine {
                             .filter_map(|i| if let Item::Track(t) = i { Some(t) } else { None })
                             .filter(|t| t.id != seed && !known.contains(&t.id))
                             .collect();
+                        // Rien de neuf (ou échec, plus bas) : le titre de départ reste noté,
+                        // sa radio n'est pas redemandée à chaque tour de boucle
+                        if !new.is_empty() {
+                            self.radio_seed = None;
+                        }
                         self.queue.extend(new);
                         self.queue_dirty = true;
                     }
@@ -833,6 +1040,11 @@ impl Engine {
         if let Some((i, _)) = self.want_play {
             if let Some(id) = self.queue.get(i).map(|t| t.id.clone()) {
                 self.ensure_download(&id);
+                // Refus Premium en série : pause, le titre demandé reste en attente
+                if self.yt.premium_hold() && !self.paused && self.player_empty() && !self.ready.contains_key(&id) && !self.pending.contains(&id) {
+                    self.pause();
+                    self.premium_status();
+                }
             }
         }
         // 1. Titre demandé prêt ? On le lance.
@@ -908,20 +1120,17 @@ impl Engine {
             Some(i)
         } else if i + 1 < len {
             Some(i + 1)
-        } else if self.end_mode == EndMode::Loop && len > 1 {
+        } else if self.end_mode == EndMode::Loop {
+            // Un seul titre dans la file : il est rejoué
             Some(0)
         } else {
             None
         };
 
-        // 3. Fin de file : on prolonge avec une radio du dernier titre
-        if i + 1 >= len && self.end_mode == EndMode::Radio && !self.radio_loading && pos > 5.0 && self.yt.cooldown_left().is_none() {
-            self.radio_loading = true;
-            let (yt, tx, seed) = (self.yt.clone(), self.ev_tx.clone(), seed_id);
-            std::thread::spawn(move || {
-                let r = yt.radio(&seed);
-                let _ = tx.send(Event::Radio(seed, r));
-            });
+        // 3. Fin de file : on prolonge avec une radio du dernier titre (une demande par titre)
+        let asked = self.radio_seed.as_deref() == Some(seed_id.as_str());
+        if i + 1 >= len && self.end_mode == EndMode::Radio && !self.radio_loading && !asked && pos > 5.0 && self.yt.cooldown_left().is_none() {
+            self.fetch_radio(seed_id);
         }
 
         // 4. Préchargement des titres suivants, un par un pour ne pas brusquer YouTube :
@@ -979,15 +1188,20 @@ impl Engine {
         if let (None, Some(next)) = (self.want_play, next) {
             let cf = self.crossfade as f64;
             let next_ready = self.ready.contains_key(&self.queue[next].id);
-            if cf > 0.0 && next_ready && dur > cf * 2.0 && self.fade_in.is_none() {
+            // Veille « à la fin du titre » : le titre va jusqu'au bout, sans enchaîner
+            let sleep_at_end = self.sleep == Some(None);
+            if cf > 0.0 && !sleep_at_end && next_ready && dur > cf * 2.0 && self.fade_in.is_none() {
                 let (start_at, len, sync) = self.plan_mix(next, cf);
                 if pos >= start_at {
                     // Titre entrant : on se place sur son premier temps, décalé du retard pris
                     // depuis le temps prévu, pour que les temps tombent ensemble
-                    let seek = sync.map(|(beat, rate)| (beat + (pos - start_at) * rate as f64, rate));
-                    let len = if sync.is_some() { len } else { (d_end(&self.current) - pos).clamp(0.5, len) };
-                    self.next_mix = Some((self.automix.style, seek.map(|s| s.0), seek.map(|s| s.1).unwrap_or(1.0)));
+                    // (retard relu dans `launch`, une fois le fichier du titre entrant ouvert)
+                    let len = if sync.is_some() { len } else { fade_len(d_end(&self.current) - pos, len) };
+                    self.next_mix = Some((self.automix.style, sync.map(|(beat, rate)| beat - start_at * rate as f64), sync.map(|s| s.1).unwrap_or(1.0)));
                     self.start(next, len);
+                    // Déjà pris par `launch` ; si le titre n'a pas pu s'ouvrir, ce calage ne
+                    // doit pas servir au lancement suivant
+                    self.next_mix = None;
                     return;
                 }
             }
@@ -996,16 +1210,20 @@ impl Engine {
                 self.request(next, if self.player_empty() { 0.0 } else { 0.3 });
             }
         }
+        // 6. Fin de file sans rien à suivre : vraie pause (interface, touches multimédia et
+        //    Discord le voient), sauf si une radio en route va fournir la suite
+        if ended && next.is_none() && self.want_play.is_none() && !self.radio_loading {
+            self.pause();
+            self.at_end = true;
+        }
     }
 
     /// Prépare l'enchaînement vers `next` : (position de départ dans le titre en cours,
     /// durée du fondu, calage éventuel = (premier temps du titre entrant, vitesse))
     fn plan_mix(&self, next: usize, cf: f64) -> (f64, f64, Option<(f64, f32)>) {
         let Some(d) = &self.current else { return (f64::MAX, cf, None) };
-        if !self.automix.sync || self.streaming {
-            return (d.end - cf, cf, None);
-        }
-        let an_in = self.ready.get(&self.queue[next].id).map(|(_, a)| *a);
+        let sync = self.automix.sync && !self.streaming;
+        let an_in = self.ready.get(&self.queue[next].id).filter(|_| sync).map(|(_, a)| *a);
         mix_plan(&d.an, d.end, d.fx.pos(), an_in.as_ref(), self.trim_silence, cf)
     }
 
@@ -1044,13 +1262,31 @@ impl Engine {
         if self.cache_mb > 0 {
             crate::audio_cache::touch(&path);
         }
-        let source = match std::fs::File::open(&path).map_err(|e| e.to_string()).and_then(|f| Decoder::try_from(f).map_err(|e| e.to_string())) {
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                // Ouverture ratée (verrou, fichier déplacé) : on ne supprime rien
+                self.ready.remove(&track.id);
+                if path.exists() {
+                    self.status_at = Instant::now();
+                    self.status = crate::i18n::trf("Lecture impossible : {}", &[&e.to_string()]);
+                } else {
+                    self.request(i, fade);
+                }
+                return;
+            }
+        };
+        let source = match Decoder::try_from(file) {
             Ok(s) => s,
             Err(e) => {
                 self.status_at = Instant::now();
                 self.status = crate::i18n::trf("Lecture impossible : {}", &[&e.to_string()]);
                 self.ready.remove(&track.id);
-                let _ = std::fs::remove_file(&path);
+                if path.starts_with(self.yt.cache_dir()) {
+                    let _ = std::fs::remove_file(&path);
+                } else if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                    self.yt.offline.forget(id);
+                }
                 return;
             }
         };
@@ -1066,7 +1302,8 @@ impl Engine {
         let path = self.yt.cache_dir().join(format!("{}.m4a", track.id));
         let Ok(f) = crate::stream::GrowingFile::open(&path, done) else { return false };
         let source = match rodio::decoder::DecoderBuilder::new().with_data(f).with_hint("m4a").with_seekable(false).build() {
-            Ok(s) => s,
+            // Décodé dans son propre fil : l'attente du téléchargement ne bloque plus le son
+            Ok(s) => crate::stream::Buffered::new(s),
             Err(_) => return false,
         };
         self.streaming = true;
@@ -1075,7 +1312,7 @@ impl Engine {
         true
     }
 
-    fn launch(&mut self, i: usize, fade: f64, source: impl Source + Send + 'static, an: Analysis) {
+    fn launch(&mut self, i: usize, fade: f64, source: impl Source + Send + 'static, mut an: Analysis) {
         let track = self.queue[i].clone();
         let dur = source
             .total_duration()
@@ -1091,31 +1328,48 @@ impl Engine {
         let player = Player::connect_new(self.sink.mixer());
         player.set_volume(if fade > 0.0 { 0.0 } else { self.gain() * track_gain });
         let fx = crate::fx::FxCtrl::new();
-        let (style, mix_seek, speed) = self.next_mix.take().unwrap_or((0, None, 1.0));
+        let (style, mix, speed) = self.next_mix.take().unwrap_or((0, None, 1.0));
         if fade > 0.0 {
             // Filtres de départ du titre entrant (avant le premier son, pas d'à-coup)
             let (_, hp, lp) = curve_in(style, 0.0);
             fx.set(hp, lp);
         }
-        player.append(crate::fx::FxSource::new(source, fx.clone()));
         fx.set_rate(speed);
-        if let Some(p) = self.resume_seek.take() {
-            let _ = player.try_seek(Duration::from_secs_f64(p));
-        } else if let Some(p) = mix_seek {
-            let _ = player.try_seek(Duration::from_secs_f64(p.max(0.0)));
-        } else if self.trim_silence && an.lead > 0.0 {
+        let mut source = crate::fx::FxSource::new(source, fx.clone());
+        let mut outro_off = false;
+        let at = if let Some(p) = self.resume_seek.take() {
+            if an.outro.is_some_and(|o| p >= o) {
+                an.outro = None;
+                outro_off = true;
+            }
+            Some(p)
+        } else if let (Some(off), Some(d)) = (mix, &self.current) {
+            // Calage : premier temps du titre entrant, décalé du retard pris depuis le temps
+            // prévu. La position du titre sortant est relue ici, à la toute fin : l'ouverture
+            // du fichier a pris du temps, et les temps doivent tomber ensemble.
+            Some(off + d.fx.pos() * speed as f64)
+        } else {
             // Saute le silence d'ouverture
-            let _ = player.try_seek(Duration::from_secs_f64(an.lead));
+            (self.trim_silence && an.lead > 0.0).then_some(an.lead)
+        };
+        // Position placée dans la source avant de la confier au lecteur : pas d'attente du fil
+        // audio, et pas un échantillon du début du titre joué avant le saut
+        if let Some(p) = at {
+            let _ = source.try_seek(to_dur(p));
         }
         let start_paused = std::mem::take(&mut self.start_paused);
         if start_paused {
             player.pause();
         }
+        player.append(source);
 
         let prev_id = self.current.as_ref().map(|d| d.track.id.clone());
         if let Some(old) = self.current.take() {
             if fade > 0.0 {
-                self.fading_out.push(Fade { player: old.player, start: Instant::now(), len: fade, id: old.track.id, gain: old.gain, fx: old.fx, style });
+                // Titre lui-même en train d'entrer (« Suivant » pendant un fondu) : il sort à
+                // partir de son volume du moment, pas du plein volume
+                let v = self.fade_in.map_or(1.0, |(start, len)| curve_in(self.fade_style, (start.elapsed().as_secs_f64() / len).min(1.0) as f32).0);
+                self.fading_out.push(Fade { player: old.player, start: Instant::now(), len: fade, id: old.track.id, gain: old.gain * v, fx: old.fx, style });
             } else {
                 old.player.stop();
             }
@@ -1137,8 +1391,10 @@ impl Engine {
             crate::history::add(&track);
         }
         self.trim_disk_cache();
-        self.current = Some(Deck { player, track, dur, end, gain: track_gain, an, fx, speed });
+        self.current = Some(Deck { player, track, dur, end, gain: track_gain, an, fx, speed, stream: self.streaming, outro_off });
+        self.at_end = false;
         self.index = Some(i);
+        self.premium_wanted = None;
         self.paused = start_paused;
         self.status.clear();
         self.update_integrations(true);
@@ -1182,7 +1438,7 @@ impl Engine {
         let drop: Vec<String> = self.ready.keys().filter(|k| !keep.contains(*k)).cloned().collect();
         for id in drop {
             if let Some((p, _)) = self.ready.remove(&id) {
-                if self.cache_mb == 0 {
+                if self.cache_mb == 0 && p.starts_with(self.yt.cache_dir()) {
                     let _ = std::fs::remove_file(&p);
                     let _ = std::fs::remove_file(p.with_extension("json"));
                 }
@@ -1191,7 +1447,9 @@ impl Engine {
     }
 
     fn publish(&mut self) {
-        if !self.status.is_empty() && self.status_at.elapsed() > Duration::from_secs(8) {
+        // En pause sur refus Premium : le message reste, rien d'autre n'explique l'arrêt
+        let held = self.paused && self.want_play.is_some() && self.yt.premium_hold();
+        if !held && !self.status.is_empty() && self.status_at.elapsed() > Duration::from_secs(8) {
             self.status.clear();
         }
         let mut s = self.shared.lock().unwrap();
@@ -1208,7 +1466,7 @@ impl Engine {
         }
         s.index = self.index;
         s.paused = self.paused;
-        s.loading = self.want_play.is_some();
+        s.loading = self.want_play.is_some() && !held;
         s.preload.clear();
         if let Some(i) = self.index {
             let len = self.queue.len();
@@ -1239,8 +1497,10 @@ impl Engine {
         (self.index, self.paused, self.want_play.is_some(), self.queue.len(), &self.status, self.current.is_some()).hash(&mut h);
         let sig = h.finish();
         let playing = self.current.is_some() && !self.paused;
-        if playing || sig != self.last_sig {
+        // Pendant un fondu la boucle tourne toutes les 10 ms : l'interface reste à 40 ms
+        if sig != self.last_sig || (playing && self.last_paint.elapsed() >= Duration::from_millis(35)) {
             self.last_sig = sig;
+            self.last_paint = Instant::now();
             (self.repaint)();
         }
     }
@@ -1249,7 +1509,7 @@ impl Engine {
 
     fn update_integrations(&mut self, new_track: bool) {
         let Some(d) = &self.current else { return };
-        let pos = Duration::from_secs_f64(d.fx.pos());
+        let pos = to_dur(d.fx.pos());
         let (track, dur, paused) = (d.track.clone(), d.dur, self.paused);
 
         if let Some(m) = &mut self.media {
@@ -1260,7 +1520,7 @@ impl Engine {
                     artist: Some(&track.artist),
                     album: None,
                     cover_url: Some(&thumb),
-                    duration: (dur > 0.0).then(|| Duration::from_secs_f64(dur)),
+                    duration: (dur > 0.0).then(|| to_dur(dur)),
                 });
             }
             let progress = Some(MediaPosition(pos));
@@ -1375,7 +1635,7 @@ fn cached_bpm(dir: &std::path::Path) -> HashMap<String, f32> {
                 .filter_map(|e| {
                     let id = e.path().file_stem()?.to_str()?.to_string();
                     let a: Analysis = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
-                    Some((id, a.bpm?))
+                    Some((id, a.sane().bpm?))
                 })
                 .collect()
         })
@@ -1433,7 +1693,9 @@ fn curve_in(style: u8, t: f32) -> (f32, f32, f32) {
 
 /// Calcul de l'enchaînement (sans état, testable) : voir `Engine::plan_mix`
 fn mix_plan(an_out: &Analysis, end_out: f64, pos: f64, an_in: Option<&Analysis>, trim: bool, cf: f64) -> (f64, f64, Option<(f64, f32)>) {
-    let simple = (end_out - cf, cf, None);
+    // Fin musicale (fondu de sortie enregistré) : l'enchaînement part au plus tard là
+    let outro = an_out.outro.filter(|_| trim).unwrap_or(f64::MAX);
+    let simple = ((end_out - cf).min(outro), cf, None);
     let Some(an_in) = an_in else { return simple };
     let (Some(b_out), Some(b_in)) = (an_out.bpm, an_in.bpm) else { return simple };
     let rate = tempo_ratio(b_out, b_in);
@@ -1445,7 +1707,7 @@ fn mix_plan(an_out: &Analysis, end_out: f64, pos: f64, an_in: Option<&Analysis>,
     let beats = ((cf / p_out / 4.0).round() * 4.0).max(8.0);
     let len = beats * p_out;
     // Départ sur un temps (début de mesure) du titre en cours, assez tôt pour finir avant sa fin
-    let k = ((end_out - len - an_out.beat) / p_out).floor();
+    let k = (((end_out - len).min(outro) - an_out.beat) / p_out).floor();
     let k = (k / 4.0).floor() * 4.0;
     if k < 0.0 {
         return simple;
@@ -1454,13 +1716,12 @@ fn mix_plan(an_out: &Analysis, end_out: f64, pos: f64, an_in: Option<&Analysis>,
     if start_at + 0.1 < pos {
         return simple;
     }
-    // Premier temps du titre entrant après son silence d'ouverture
+    // Premier début de mesure du titre entrant après son silence d'ouverture (à défaut de
+    // mesure connue : premier temps), avec 30 ms de tolérance sur la détection
     let p_in = 60.0 / b_in as f64;
     let lead = if trim { an_in.lead } else { 0.0 };
-    let mut beat = an_in.beat;
-    if beat < lead {
-        beat += ((lead - beat) / p_in).ceil() * p_in;
-    }
+    let step = if an_in.bar { 4.0 * p_in } else { p_in };
+    let beat = an_in.beat + ((lead - 0.03 - an_in.beat) / step).ceil() * step;
     (start_at, len, Some((beat, rate)))
 }
 
@@ -1476,6 +1737,55 @@ mod tests {
         // Durée connue : titre normal, on cherche une autre version
         assert!(!is_live(no_format, Some(210.0)) && is_blocked(no_format, Some(210.0)));
         assert!(is_blocked("ERROR: [youtube] abc: Video unavailable", None));
+    }
+
+    /// Valeurs relues du disque (state.json, config.json, analyses) : ni panique ni boucle sans fin
+    #[test]
+    fn valeurs_du_disque() {
+        for bad in [f64::NAN, -3.0, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            assert_eq!(to_dur(bad), Duration::ZERO, "{bad}");
+        }
+        assert_eq!(to_dur(2.5), Duration::from_millis(2500));
+        for (a, b) in [(0.0, 120.0), (120.0, 0.0), (0.0, 0.0), (f32::NAN, 120.0), (120.0, f32::NAN), (-120.0, 120.0), (f32::INFINITY, 120.0)] {
+            assert!((tempo_ratio(a, b) - 1.0).abs() > MAX_TEMPO_GAP, "{a} / {b}");
+        }
+        assert!((tempo_ratio(70.0, 140.0) - 1.0).abs() < 1e-6);
+        // Tempo absurde : enchaînement simple, sans calage
+        let ok = Analysis { bpm: Some(120.0), beat: 1.0, ..Default::default() };
+        for bpm in [0.0, f32::NAN, -5.0, f32::INFINITY] {
+            let bad = Analysis { bpm: Some(bpm), ..ok };
+            assert!(mix_plan(&bad, 200.0, 0.0, Some(&ok), true, 8.0).2.is_none(), "sortant {bpm}");
+            assert!(mix_plan(&ok, 200.0, 0.0, Some(&bad), true, 8.0).2.is_none(), "entrant {bpm}");
+        }
+        for (bad, want) in [(f32::NAN, 0.0), (-1.0, 0.0), (f32::INFINITY, 0.0), (0.3, 0.3)] {
+            assert_eq!(sane_fade(bad), want);
+        }
+        // Fondu réglé sous 0,5 s (le `clamp(0.5, len)` d'avant paniquait), reste du titre absurde
+        assert_eq!((fade_len(3.0, 0.3), fade_len(3.0, 8.0), fade_len(0.1, 8.0), fade_len(20.0, 8.0)), (0.3, 3.0, 0.5, 8.0));
+        assert!(fade_len(f64::NAN, 8.0).is_nan() && fade_len(3.0, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn enchainement() {
+        let a = Analysis { bpm: Some(120.0), beat: 1.3, bar: true, ..Default::default() };
+        let b = Analysis { bpm: Some(120.0), beat: 0.5, bar: true, lead: 1.0, ..Default::default() };
+        let near = |x: f64, y: f64| (x - y).abs() < 1e-3;
+        // Départ sur un début de mesure ; entrée sur la mesure suivante, pas sur un simple temps
+        let (at, len, sync) = mix_plan(&a, 200.0, 0.0, Some(&b), true, 8.0);
+        assert!(near(at, 191.3) && near(len, 8.0) && near(sync.unwrap().0, 2.5), "{at} {len} {sync:?}");
+        // Mesure inconnue : temps suivant, comme avant
+        let sync = mix_plan(&a, 200.0, 0.0, Some(&Analysis { bar: false, ..b }), true, 8.0).2;
+        assert!(near(sync.unwrap().0, 1.0), "{sync:?}");
+        // Demi-tempo : la mesure du titre entrant dure 4 de SES temps
+        let (_, _, sync) = mix_plan(&a, 200.0, 0.0, Some(&Analysis { bpm: Some(60.0), ..b }), true, 8.0);
+        assert!(near(sync.unwrap().0, 4.5) && sync.unwrap().1 == 1.0, "{sync:?}");
+        // Fin musicale : avancée, avec ou sans tempo, seulement si la coupe est active
+        let a = Analysis { outro: Some(185.0), ..a };
+        assert!(near(mix_plan(&a, 200.0, 0.0, Some(&b), true, 8.0).0, 183.3));
+        assert_eq!(mix_plan(&a, 200.0, 0.0, None, true, 8.0).0, 185.0);
+        assert_eq!(mix_plan(&a, 200.0, 0.0, None, false, 8.0).0, 192.0);
+        // Fondu plus long que la partie rognée : il part comme avant
+        assert_eq!(mix_plan(&a, 200.0, 0.0, None, true, 20.0).0, 180.0);
     }
 
     /// Pistes synthétiques A (sortant) et B (entrant) : les grosses caisses de B, jouées à la

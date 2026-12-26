@@ -11,7 +11,6 @@ const THUMB: u32 = 96;
 const BG: u32 = 48;
 const MAX_TEXTURES: usize = 250;
 const WORKERS: usize = 4;
-const TIMEOUT: Duration = Duration::from_secs(10);
 /// Attente avant de redemander une image en échec
 const RETRY: Duration = Duration::from_secs(45);
 
@@ -77,7 +76,8 @@ impl Thumbs {
             self.map.insert(key, (state, self.frame));
         }
         if self.map.len() > MAX_TEXTURES {
-            let mut ages: Vec<(u64, String)> = self.map.iter().map(|(k, (_, f))| (*f, k.clone())).collect();
+            // Jamais une vignette demandée à l'image précédente : elle serait retéléchargée aussitôt, sans fin
+            let mut ages: Vec<(u64, String)> = self.map.iter().filter(|(_, (_, f))| f + 1 < self.frame).map(|(k, (_, f))| (*f, k.clone())).collect();
             ages.sort();
             for (_, k) in ages.into_iter().take(self.map.len() - MAX_TEXTURES) {
                 self.map.remove(&k);
@@ -128,15 +128,56 @@ pub fn fetch_art(id: &str) -> Option<(ColorImage, egui::Color32)> {
     fetch(&format!("t:{id}"))
 }
 
+fn download(url: &str) -> Option<Vec<u8>> {
+    let mut resp = crate::tools::http_images().get(url).call().ok()?;
+    resp.body_mut().read_to_vec().ok()
+}
+
+/// Image d'un titre (aussi gardée avec les téléchargements hors ligne)
+pub fn fetch_jpg(id: &str) -> Option<Vec<u8>> {
+    download(&format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+}
+
+/// Vignette (t:) et fond flou (b:) viennent de la même image : un seul téléchargement,
+/// même demandés au même moment. Les 8 dernières restent en mémoire (~15 Ko chacune).
+fn shared_jpg(id: &str) -> Option<Vec<u8>> {
+    type Cell = Arc<std::sync::OnceLock<Option<Vec<u8>>>>;
+    static CELLS: Mutex<Vec<(String, Cell)>> = Mutex::new(Vec::new());
+    let cell = {
+        let mut cells = CELLS.lock().unwrap();
+        match cells.iter().find(|(k, _)| k == id) {
+            Some((_, c)) => c.clone(),
+            None => {
+                if cells.len() >= 8 {
+                    cells.remove(0);
+                }
+                cells.push((id.to_string(), Cell::default()));
+                cells[cells.len() - 1].1.clone()
+            }
+        }
+    };
+    // Le second demandeur attend ici la fin du téléchargement du premier
+    let bytes = cell.get_or_init(|| fetch_jpg(id)).clone();
+    if bytes.is_none() {
+        // Échec : pas gardé, le prochain essai retéléchargera
+        CELLS.lock().unwrap().retain(|(_, c)| !Arc::ptr_eq(c, &cell));
+    }
+    bytes
+}
+
 fn fetch(key: &str) -> Option<(ColorImage, egui::Color32)> {
     let (kind, id) = key.split_once(':')?;
     // mqdefault = 320x180 : la pochette est centrée, on garde le carré du milieu
     let img = if std::env::var("YTM_DEMO").is_ok() {
         demo_art(id)
     } else {
-        let url = if kind == "u" { id.to_string() } else { format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg") };
-        let mut resp = ureq::get(&url).config().timeout_global(Some(TIMEOUT)).build().call().ok()?;
-        let bytes = resp.body_mut().read_to_vec().ok()?;
+        // Titre gardé hors ligne : sa pochette est déjà sur le disque
+        let saved = (kind != "u").then(|| std::fs::read(crate::config::base_dir().join("offline").join(format!("{id}.jpg"))).ok()).flatten();
+        let bytes = match saved {
+            Some(b) => b,
+            None if kind == "u" => download(id)?,
+            None => shared_jpg(id)?,
+        };
         image::load_from_memory(&bytes).ok()?
     };
     let (w, h) = (img.width(), img.height());

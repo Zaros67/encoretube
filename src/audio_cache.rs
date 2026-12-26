@@ -12,7 +12,27 @@ fn sidecar(audio: &Path) -> PathBuf {
 
 /// Analyse déjà calculée pour ce fichier (évite de relire tout le titre)
 pub fn load_analysis(audio: &Path) -> Option<Analysis> {
-    serde_json::from_str(&std::fs::read_to_string(sidecar(audio)).ok()?).ok()
+    serde_json::from_str::<Analysis>(&std::fs::read_to_string(sidecar(audio)).ok()?).ok().map(Analysis::sane)
+}
+
+/// Une seule analyse à la fois : le processeur reste disponible, et le lecteur et le
+/// téléchargement hors ligne n'analysent jamais le même titre en même temps
+pub fn analysis_turn() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Analyse du titre : relue si elle existe déjà, sinon calculée et enregistrée
+pub fn analysis_of(audio: &Path) -> Analysis {
+    load_analysis(audio).unwrap_or_else(|| {
+        let _one = analysis_turn();
+        // Un autre fil a pu la faire pendant l'attente
+        load_analysis(audio).unwrap_or_else(|| {
+            let a = crate::analysis::analyze(audio);
+            save_analysis(audio, &a);
+            a
+        })
+    })
 }
 
 pub fn save_analysis(audio: &Path, a: &Analysis) {

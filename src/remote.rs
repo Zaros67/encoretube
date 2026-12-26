@@ -44,11 +44,13 @@ pub struct Remote {
     m: Mutex<Mirror>,
     pub demo: Mutex<Option<Shared>>,
     clients: AtomicUsize,
+    /// Un j'aime est en route vers YouTube : les suivants sont ignorés
+    liking: std::sync::atomic::AtomicBool,
 }
 
 impl Remote {
     pub fn spawn(tx: Sender<Cmd>, jobs: Sender<Job>, shared: Arc<Mutex<Shared>>, api: Arc<ytapi::YtApi>, yt: Arc<Ytdlp>, wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        let r = Arc::new(Self { tx, jobs, shared, api, yt, wake: Box::new(wake), m: Mutex::default(), demo: Mutex::new(None), clients: AtomicUsize::new(0) });
+        let r = Arc::new(Self { tx, jobs, shared, api, yt, wake: Box::new(wake), m: Mutex::default(), demo: Mutex::new(None), clients: AtomicUsize::new(0), liking: Default::default() });
         match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], PORT))) {
             Ok(l) => {
                 let me = r.clone();
@@ -181,14 +183,18 @@ impl Remote {
             "like" => {
                 let on = v["on"].as_bool().unwrap_or(false);
                 let current = { let s = self.shared.lock().unwrap(); s.index.and_then(|i| s.queue.get(i)).is_some_and(|t| t.id == id) };
-                if !current {
+                // Un seul à la fois : des messages en rafale ne créent pas un fil chacun
+                if !current || self.liking.swap(true, Ordering::Relaxed) {
                     return;
                 }
                 self.set_liked(&id, on);
                 let me = self.clone();
-                std::thread::spawn(move || match me.api.like(&id, on) {
-                    Ok(()) => { let _ = me.jobs.send(Job::RemoteLiked(id, on)); (me.wake)(); }
-                    Err(e) => { me.set_liked(&id, !on); me.say(&e); }
+                std::thread::spawn(move || {
+                    match me.api.like(&id, on) {
+                        Ok(()) => { let _ = me.jobs.send(Job::RemoteLiked(id, on)); (me.wake)(); }
+                        Err(e) => { me.set_liked(&id, !on); me.say(&e); }
+                    }
+                    me.liking.store(false, Ordering::Relaxed);
                 });
             }
             // La file a pu bouger depuis l'affichage : on vérifie que c'est bien ce titre-là

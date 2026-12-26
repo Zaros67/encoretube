@@ -2,10 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SavedPlaylist {
     pub name: String,
     pub url: String,
+    /// Pochettes (identifiants de titres) et nombre de titres, relevés au dernier chargement de la liste.
+    /// Absents d'un ancien config.json, et omis tant qu'ils sont inconnus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -241,11 +247,19 @@ pub fn patch(key: &str, value: f32) {
     if NO_SAVE.load(Ordering::Relaxed) {
         return;
     }
-    let Some(mut v) = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return };
-    v[key] = value.into();
-    if let Ok(s) = serde_json::to_string_pretty(&v) {
-        write_atomic(&config_path(), &s);
+    // Même verrou que `save`, tenu de la lecture à l'écriture : aucun réglage perdu entre les deux
+    let mut last = LAST.lock().unwrap();
+    let Some(s) = std::fs::read_to_string(config_path()).ok().and_then(|s| patch_text(&s, key, value)) else { return };
+    if *last != s && write_atomic(&config_path(), &s) {
+        *last = s;
     }
+}
+
+/// config.json avec un réglage changé, réécrit comme `save` (pour que `LAST` reste comparable)
+fn patch_text(text: &str, key: &str, value: f32) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    *v.as_object_mut()?.get_mut(key)? = value.into();
+    serde_json::to_string_pretty(&serde_json::from_value::<Config>(v).ok()?).ok()
 }
 
 pub fn today() -> u64 {
@@ -259,10 +273,21 @@ pub fn log(msg: &str) {
     if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
         let _ = std::fs::rename(&path, base_dir().join("encoretube.old.log"));
     }
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[{secs}] {msg}");
+        let _ = writeln!(f, "[{}] {msg}", local_time());
     }
+}
+
+/// Date et heure locales, lisibles dans le journal
+#[cfg(windows)]
+fn local_time() -> String {
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+#[cfg(not(windows))]
+fn local_time() -> String {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string()
 }
 
 #[cfg(test)]
@@ -278,5 +303,31 @@ mod tests {
         assert!(!super::write_atomic(&blocked, "x"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playlist_ancienne_et_nouvelle() {
+        // Ancien fichier : sans pochettes ni compteur, et réécrit à l'identique
+        let old = r#"{"name":"Mix","url":"u"}"#;
+        let p: super::SavedPlaylist = serde_json::from_str(old).unwrap();
+        assert!(p.covers.is_empty() && p.count.is_none());
+        assert_eq!(serde_json::to_string(&p).unwrap(), old);
+        // Nouveau fichier : relu en entier
+        let p: super::SavedPlaylist = serde_json::from_str(r#"{"name":"Mix","url":"u","covers":["a"],"count":3}"#).unwrap();
+        assert_eq!((p.covers.len(), p.count), (1, Some(3)));
+    }
+
+    #[test]
+    fn reglage_de_la_telecommande() {
+        let text = serde_json::to_string_pretty(&super::Config::default()).unwrap();
+        let out = super::patch_text(&text, "volume", 0.25).unwrap();
+        let cfg: super::Config = serde_json::from_str(&out).unwrap();
+        assert_eq!(cfg.volume, 0.25);
+        // Même forme que `save` : le reste est intact, et rien à réécrire ensuite
+        assert_eq!(out, serde_json::to_string_pretty(&cfg).unwrap());
+        assert_eq!(out.lines().count(), text.lines().count());
+        // Réglage inconnu ou fichier illisible : on n'écrit rien
+        assert!(super::patch_text(&text, "inconnu", 1.0).is_none());
+        assert!(super::patch_text("{", "volume", 1.0).is_none());
     }
 }

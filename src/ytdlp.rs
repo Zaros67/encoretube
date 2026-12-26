@@ -5,11 +5,20 @@ use crate::i18n::tr;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Préfixe des erreurs « YouTube demande une pause » : le lecteur réessaie au lieu de sauter le titre
 pub const PAUSE: &str = "[pause] ";
+
+/// Refus Premium de suite, compte connecté, avant d'arrêter les téléchargements
+const PREMIUM_LIMIT: u32 = 2;
+
+/// Titre réservé aux abonnés : pas d'abonnement, ou session périmée (YouTube voit un visiteur)
+pub fn is_premium_only(e: &str) -> bool {
+    e.contains("Music Premium members")
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Track {
@@ -59,6 +68,36 @@ pub fn session_complete(text: &str) -> bool {
     names_complete(&cookie_names(text).into_iter().collect::<Vec<_>>())
 }
 
+/// Échéance d'une liste demandée à yt-dlp : au-delà il est bloqué et on l'arrête
+const LIST_LIMIT: Duration = Duration::from_secs(600);
+/// Échéance d'un téléchargement : très large, un long mix sur une ligne lente doit aboutir
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(3600);
+
+/// Début du nom des anciens dossiers de cache mis de côté pour être effacés
+const CACHE_ASIDE: &str = "cache.a-vider-";
+
+/// Ménage du lancement, hors du fil de l'interface : anciens caches mis de côté, et copies
+/// de cookies laissées par un yt-dlp interrompu (effacées sans être lues). Une copie dont
+/// le processus tourne encore (autre instance) est laissée.
+fn startup_cleanup(base: &Path) {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for e in entries(base) {
+        if e.file_name().to_string_lossy().starts_with(CACHE_ASIDE) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    for e in entries(&base.join("cookies-ytdlp")) {
+        if !copy_in_use(&e.file_name().to_string_lossy(), crate::tools::pid_alive) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Copie de cookies « <pid>-<n>.txt » : encore utilisée par un processus en vie ?
+fn copy_in_use(name: &str, alive: impl Fn(u32) -> bool) -> bool {
+    name.split_once('-').and_then(|(pid, _)| pid.parse().ok()).is_some_and(alive)
+}
+
 pub struct Ytdlp {
     exe: Mutex<Option<PathBuf>>,
     deno: Mutex<Option<PathBuf>>,
@@ -66,20 +105,33 @@ pub struct Ytdlp {
     /// Session complète ? (mémorisé selon la date de cookies.txt, pour ne pas le relire à chaque image)
     session: Mutex<Option<(std::time::SystemTime, bool)>>,
     cache: PathBuf,
+    /// Titres gardés pour l'écoute hors ligne
+    pub offline: crate::offline::Offline,
+    /// Lecteur (lecture) et téléchargement hors ligne (écriture) ne demandent pas en même temps
+    pub gate: std::sync::RwLock<()>,
     /// Frein anti-blocage : pas de requête avant cet instant
     cooldown: Mutex<(Option<Instant>, u64)>,
+    /// Refus Premium de suite avec compte connecté
+    premium_refused: AtomicU32,
 }
 
 impl Ytdlp {
     /// Les outils sont fournis plus tard par `set_tools` (recherche / téléchargement au démarrage)
     pub fn new(base: &Path, keep_cache: bool) -> Self {
         let cache = base.join("cache");
-        // Sans cache persistant, on repart d'un dossier propre à chaque lancement
+        // Sans cache persistant, on repart d'un dossier propre à chaque lancement. L'ancien est
+        // d'abord mis de côté (instantané) puis effacé dans un fil : la lecture écrit déjà dans
+        // le neuf, le vidage ne peut donc pas toucher à ce qu'elle télécharge.
         if !keep_cache {
-            let _ = std::fs::remove_dir_all(&cache);
+            let aside = base.join(format!("{CACHE_ASIDE}{}", std::process::id()));
+            if cache.exists() && std::fs::rename(&cache, &aside).is_err() {
+                let _ = std::fs::remove_dir_all(&cache);
+            }
         }
         let _ = std::fs::create_dir_all(&cache);
-        Self { exe: Mutex::new(None), deno: Mutex::new(None), cookies: base.join("cookies.txt"), session: Mutex::new(None), cache, cooldown: Mutex::new((None, 0)) }
+        let dir = base.to_path_buf();
+        std::thread::spawn(move || startup_cleanup(&dir));
+        Self { exe: Mutex::new(None), deno: Mutex::new(None), cookies: base.join("cookies.txt"), session: Mutex::new(None), cache, offline: crate::offline::Offline::new(base), gate: Default::default(), cooldown: Mutex::new((None, 0)), premium_refused: AtomicU32::new(0) }
     }
 
     pub fn set_tools(&self, t: &crate::tools::Tools) {
@@ -142,6 +194,21 @@ impl Ytdlp {
         c.0.and_then(|t| t.checked_duration_since(Instant::now()))
     }
 
+    /// Trop de refus Premium de suite : plus de téléchargement avant `premium_retry`
+    pub fn premium_hold(&self) -> bool {
+        self.premium_refused.load(Ordering::Relaxed) >= PREMIUM_LIMIT
+    }
+
+    /// Un refus Premium n'a pas encore été effacé par un vrai téléchargement
+    pub fn premium_refusing(&self) -> bool {
+        self.premium_refused.load(Ordering::Relaxed) > 0
+    }
+
+    /// L'utilisateur relance la lecture ou reconnecte son compte : on réessaie
+    pub fn premium_retry(&self) {
+        self.premium_refused.store(0, Ordering::Relaxed);
+    }
+
     fn pause_message(&self) -> Option<String> {
         self.cooldown_left().map(|d| format!("{PAUSE}{}", crate::i18n::trf("YouTube demande une pause : nouvel essai dans {} min.", &[&(d.as_secs() / 60 + 1).to_string()])))
     }
@@ -158,7 +225,7 @@ impl Ytdlp {
         let exe = self.exe.lock().unwrap().clone().ok_or(tr("Préparation de yt-dlp en cours, réessaie dans un instant."))?;
         let mut c = Command::new(exe);
         crate::tools::hide_console(&mut c);
-        c.args(["--ignore-config", "--no-warnings"]);
+        c.args(["--ignore-config"]);
         if let Some(d) = self.deno.lock().unwrap().as_ref() {
             c.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
         }
@@ -170,21 +237,38 @@ impl Ytdlp {
         Ok(c)
     }
 
-    fn run(&self, mut c: Command) -> Result<String, String> {
+    /// `quiet` : l'échec n'est pas noté ici, l'appelant écrit sa propre ligne dans le journal
+    fn run(&self, c: Command, quiet: bool, limit: Duration) -> Result<String, String> {
         // Copie de cookies.txt donnée à yt-dlp (voir `cookies_copy`)
         let copy = c.get_args().skip_while(|a| *a != "--cookies").nth(1).map(PathBuf::from);
         let before = copy.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        let out = c.output();
+        let out = crate::tools::run_limited(c, limit);
         if let Some(copy) = copy {
-            // Cookies renouvelés par Google pendant l'appel : repris dans l'original
-            crate::cookies::merge_from_copy(&self.cookies, &copy, &before);
+            // Cookies renouvelés par Google pendant l'appel : repris dans l'original (sauf
+            // d'un yt-dlp arrêté à l'échéance ou jamais lancé : sa copie n'est pas fiable)
+            if out.is_ok() {
+                crate::cookies::merge_from_copy(&self.cookies, &copy, &before);
+            }
             let _ = std::fs::remove_file(&copy);
         }
-        let out = out.map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
+        let out = out.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                crate::config::log(&format!("yt-dlp : {e}"));
+                return format!("yt-dlp ne répond plus ({e})");
+            }
+            format!("Impossible de lancer yt-dlp : {e}")
+        })?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("cookies are no longer valid") {
+                crate::config::log("yt-dlp : cookies du compte périmés");
+            }
+            // Sans les avertissements qui précèdent : un « 429 » réessayé n'est pas un blocage
+            let err = &err[err.find("ERROR:").unwrap_or(0)..];
             let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("erreur inconnue");
-            crate::config::log(&format!("yt-dlp : {}", last.trim()));
+            if !quiet {
+                crate::config::log(&format!("yt-dlp : {}", last.trim()));
+            }
             // Trop de requêtes / « confirm you're not a bot » : on lève le pied, de plus en plus longtemps
             let low = err.to_lowercase();
             if low.contains("429") || low.contains("too many requests") || low.contains("rate-limit") || low.contains("rate limit") || low.contains("not a bot") {
@@ -203,14 +287,19 @@ impl Ytdlp {
 
     /// Liste le contenu d'une playlist / recherche / radio sans rien télécharger.
     pub fn list(&self, url: &str, limit: usize) -> Result<Vec<Item>, String> {
-        self.list_with(url, limit, true)
+        self.list_with(url, limit, true, false)
     }
 
-    fn list_with(&self, url: &str, limit: usize, auth: bool) -> Result<Vec<Item>, String> {
+    /// Comme `list`, pour un appelant qui note lui-même l'échec (une seule ligne au journal)
+    pub fn list_quiet(&self, url: &str, limit: usize) -> Result<Vec<Item>, String> {
+        self.list_with(url, limit, true, true)
+    }
+
+    fn list_with(&self, url: &str, limit: usize, auth: bool, quiet: bool) -> Result<Vec<Item>, String> {
         let mut c = self.cmd_with(auth)?;
         c.args(["--flat-playlist", "-J", "--playlist-end", &limit.to_string()]);
         c.arg(url);
-        let out = self.run(c)?;
+        let out = self.run(c, quiet, LIST_LIMIT)?;
         let v: Value = serde_json::from_str(&out).map_err(|e| format!("Réponse yt-dlp illisible : {e}"))?;
         let entries = v["entries"].as_array().cloned().unwrap_or_default();
         Ok(entries.iter().filter_map(parse_entry).collect())
@@ -220,7 +309,7 @@ impl Ytdlp {
     pub fn search(&self, query: &str, section: &str) -> Result<Vec<Item>, String> {
         let url = format!("https://music.youtube.com/search?q={}#{}", url_encode(query), url_encode(section));
         // Données publiques : pas besoin du compte
-        self.list_with(&url, 30, false)
+        self.list_with(&url, 30, false, false)
     }
 
     /// Remplacements déjà trouvés pour les titres bloqués (identifiant → autre version)
@@ -247,6 +336,10 @@ impl Ytdlp {
     /// Télécharge `alt` et l'enregistre sous l'identifiant d'origine `id` (le cache le retrouve ensuite)
     pub fn download_as(&self, id: &str, alt: &str) -> Result<PathBuf, String> {
         let p = self.download(alt)?;
+        // Fichier gardé hors ligne : il reste à sa place
+        if !p.starts_with(&self.cache) {
+            return Ok(p);
+        }
         let target = self.cache.join(format!("{id}.m4a"));
         match std::fs::rename(&p, &target) {
             Ok(()) => {
@@ -270,18 +363,18 @@ impl Ytdlp {
     }
 
     pub fn liked(&self) -> Result<Vec<Item>, String> {
-        self.list("https://music.youtube.com/playlist?list=LM", 500)
+        self.list_quiet("https://music.youtube.com/playlist?list=LM", 500)
     }
 
     /// Radio « mix » à partir d'un titre (comme la lecture auto de YT Music)
     pub fn radio(&self, video_id: &str) -> Result<Vec<Item>, String> {
         let url = format!("https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}");
-        self.list_with(&url, 40, false)
+        self.list_with(&url, 40, false, false)
     }
 
     /// Tente de récupérer les playlists du compte (dépend du support yt-dlp)
     pub fn my_playlists(&self) -> Result<Vec<Item>, String> {
-        let items = self.list("https://www.youtube.com/feed/playlists", 200)?;
+        let items = self.list_quiet("https://www.youtube.com/feed/playlists", 200)?;
         Ok(items.into_iter().filter(|i| matches!(i, Item::Playlist { .. })).collect())
     }
 
@@ -291,6 +384,9 @@ impl Ytdlp {
     }
 
     pub fn download(&self, id: &str) -> Result<PathBuf, String> {
+        if let Some(p) = self.offline.path(id) {
+            return Ok(p);
+        }
         let cached = self.cache.join(format!("{id}.m4a"));
         // Un fichier sans son analyse (.json) est un téléchargement interrompu : on le refait
         if cached.exists() {
@@ -299,7 +395,25 @@ impl Ytdlp {
             }
             let _ = std::fs::remove_file(&cached);
         }
-        self.download_with(id, None)
+        let start = Instant::now();
+        let mut r = self.download_with(id, None);
+        let refused = |r: &Result<PathBuf, String>| r.as_ref().is_err_and(|e| is_premium_only(e)) && self.has_cookies();
+        if refused(&r) {
+            // Session peut-être périmée : renouvelée une seule fois pour tous les téléchargements en cours
+            crate::config::log(&format!("{id} réservé Premium : renouvellement de la session"));
+            if crate::login::refresh(start, "titre refusé comme réservé à Premium") {
+                crate::config::log(&format!("{id} : session renouvelée, nouvel essai"));
+                r = self.download_with(id, None);
+            } else {
+                crate::config::log(&format!("{id} : session non renouvelée (échec, impossible ou trop récent)"));
+            }
+        }
+        if r.is_ok() {
+            self.premium_retry();
+        } else if refused(&r) {
+            self.premium_refused.fetch_add(1, Ordering::Relaxed);
+        }
+        r
     }
 
     fn download_with(&self, id: &str, client: Option<&str>) -> Result<PathBuf, String> {
@@ -314,7 +428,7 @@ impl Ytdlp {
         c.args(["--print", "after_move:filepath", "-o"]);
         c.arg(self.cache.join("%(id)s.%(ext)s"));
         c.arg(format!("https://music.youtube.com/watch?v={id}"));
-        let out = self.run(c)?;
+        let out = self.run(c, false, DOWNLOAD_LIMIT)?;
         let path = out.lines().rev().find(|l| !l.trim().is_empty()).map(|l| PathBuf::from(l.trim()));
         match path {
             Some(p) if p.exists() => Ok(p),
@@ -406,6 +520,31 @@ mod tests {
     use super::*;
     fn t(id: &str, title: &str, artist: &str) -> Track {
         Track { id: id.into(), title: title.into(), artist: artist.into(), duration: None }
+    }
+
+    #[test]
+    fn copies_de_cookies() {
+        let alive = |pid| pid == 42;
+        assert!(copy_in_use("42-3.txt", alive));
+        // Processus disparu, ou nom qui n'est pas le nôtre : à effacer
+        assert!(!copy_in_use("7-0.txt", alive));
+        assert!(!copy_in_use("autre.txt", alive));
+    }
+
+    #[test]
+    fn reserve_premium() {
+        assert!(is_premium_only("ERROR: [youtube] abc: This video is only available to Music Premium members"));
+        assert!(!is_premium_only("ERROR: [youtube] abc: Video unavailable"));
+        // Deux refus de suite arrêtent les téléchargements, jusqu'à une relance
+        let dir = std::env::temp_dir().join(format!("encoretube-premium-{}", std::process::id()));
+        let yt = Ytdlp::new(&dir, true);
+        yt.premium_refused.fetch_add(1, Ordering::Relaxed);
+        assert!(!yt.premium_hold());
+        yt.premium_refused.fetch_add(1, Ordering::Relaxed);
+        assert!(yt.premium_hold());
+        yt.premium_retry();
+        assert!(!yt.premium_hold());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Les cas vus dans le journal : la bonne version et le bon artiste doivent gagner

@@ -3,11 +3,14 @@
 
 use crate::i18n::{tr, trf};
 use crate::config::{self, ColorMode, EndMode, SavedPlaylist};
+use crate::offline::Status;
 use crate::player::{Cmd, Shared};
 use crate::ui_kit::{self as k, Icon, BG, BORDER, HOVER, SELECTED, SURFACE, SURFACE_2, TEXT, TEXT_2, TEXT_FAINT, TEXT_WEAK};
 use crate::ytdlp::{Item, Track};
 use crate::{connect, screens, App, Source, View, REPO_URL, VERSION};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,6 +24,205 @@ pub struct Toast {
     pub text: String,
     pub kind: ToastKind,
     pub at: Instant,
+}
+
+/// Type d'un message posé dans `self.error` (sans type explicite) : deviné sur quelques mots
+fn toast_kind(msg: &str) -> ToastKind {
+    let m = msg.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    if has(&["impossible", "introuvable", "refus", "échec", "failed", "couldn't", "unavailable"]) {
+        ToastKind::Warn
+    } else if has(&["déconnecté", "signed out"]) {
+        // contient « connecté » sans être une réussite
+        ToastKind::Info
+    } else if has(&["connecté", "ajouté", "importée", "connected", "added to", "imported"]) {
+        ToastKind::Success
+    } else {
+        ToastKind::Info
+    }
+}
+
+fn item_key(i: &Item) -> &str {
+    match i {
+        Item::Track(t) => &t.id,
+        Item::Playlist { url, .. } => url,
+    }
+}
+
+/// Ce que la liste affichée recalculait à chaque image : lignes visibles, numéros, compteurs.
+/// Refait tout seul dès que `results` ou le filtre change (voir `fresh`). Il ne sert qu'à l'affichage :
+/// un clic relit toujours `results`, donc un cache périmé ne peut pas lancer un autre titre.
+#[derive(Default)]
+struct ListCache {
+    ptr: usize,
+    len: usize,
+    ends: (String, String),
+    filter: String,
+    /// Index (dans `results`) des lignes qui passent le filtre
+    visible: Vec<usize>,
+    /// Rang parmi les titres de chaque ligne de `results`
+    track_idx: Vec<usize>,
+    n_tracks: usize,
+    /// Titres parmi les lignes visibles
+    shown_tracks: usize,
+    /// Durée cumulée des titres visibles, et nombre de ceux dont la durée est inconnue
+    secs: f64,
+    no_dur: usize,
+    /// Pochettes de l'en-tête : les 4 premiers titres différents, ou un seul s'il y en a moins
+    mosaic: Vec<String>,
+}
+
+/// Largeur maximale de la liste de titres et de son en-tête (colonne centrée au-delà)
+const LIST_W: f32 = 1040.0;
+
+/// « 1 titre », « 12 titres »
+fn tracks_label(n: usize) -> String {
+    if n == 1 { tr("1 titre").to_string() } else { trf("{} titres", &[&n.to_string()]) }
+}
+
+/// Durée totale de `n` titres dont `missing` sans durée connue : « 33 min », « 2 h 05 »,
+/// « plus de … » s'il en manque quelques-unes, rien s'il en manque plus du quart
+fn total_label(secs: f64, missing: usize, n: usize) -> Option<String> {
+    if n == 0 || secs <= 0.0 || missing * 4 > n {
+        return None;
+    }
+    let m = ((secs / 60.0).round() as u64).max(1);
+    let d = if m < 60 { format!("{m} min") } else { trf("{} h {}", &[&(m / 60).to_string(), &format!("{:02}", m % 60)]) };
+    Some(if missing > 0 { trf("plus de {}", &[&d]) } else { d })
+}
+
+/// Durée des titres après le rang `c` : (secondes, titres sans durée connue)
+fn sum_rest(queue: &[Track], c: usize) -> (f64, usize) {
+    queue.iter().skip(c + 1).fold((0.0, 0), |(s, m), t| match t.duration {
+        Some(d) => (s + d, m),
+        None => (s, m + 1),
+    })
+}
+
+/// `sum_rest` gardé tant que la file et le titre en cours ne changent pas (relu au plus toutes les 2 s,
+/// pour les durées apprises entre-temps) : la file peut compter des milliers de titres
+fn queue_rest(queue: &[Track], c: usize) -> (f64, usize) {
+    let id = |t: Option<&Track>| t.map_or(String::new(), |t| t.id.clone());
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if let Some((len, cur, next, last, at, v)) = &u.queue {
+            let same = *len == queue.len() && *cur == c && queue.get(c + 1).map_or("", |t| &t.id) == next && queue.last().map_or("", |t| &t.id) == last;
+            if same && at.elapsed() < Duration::from_secs(2) {
+                return *v;
+            }
+        }
+        let v = sum_rest(queue, c);
+        u.queue = Some((queue.len(), c, id(queue.get(c + 1)), id(queue.last()), Instant::now(), v));
+        v
+    })
+}
+
+/// Bande de `max` px au plus, centrée dans `r` (sur un pixel entier)
+fn center_x(r: Rect, max: f32) -> Rect {
+    if r.width() <= max {
+        return r;
+    }
+    let left = (r.center().x - max / 2.0).round();
+    Rect::from_min_max(egui::pos2(left, r.top()), egui::pos2(left + max, r.bottom()))
+}
+
+impl ListCache {
+    /// Même liste (adresse, longueur, première et dernière ligne) et même filtre
+    fn fresh(&self, results: &[Item], filter: &str) -> bool {
+        self.ptr == results.as_ptr() as usize
+            && self.len == results.len()
+            && self.filter == filter
+            && self.ends.0 == results.first().map_or("", item_key)
+            && self.ends.1 == results.last().map_or("", item_key)
+    }
+
+    fn build(results: &[Item], filter: &str) -> Self {
+        let f = filter.trim().to_lowercase();
+        let mut c = ListCache {
+            ptr: results.as_ptr() as usize,
+            len: results.len(),
+            ends: (results.first().map_or("", item_key).to_string(), results.last().map_or("", item_key).to_string()),
+            filter: filter.to_string(),
+            ..Default::default()
+        };
+        for (i, it) in results.iter().enumerate() {
+            c.track_idx.push(c.n_tracks);
+            let (a, b, track) = match it {
+                Item::Track(t) => (&t.title, &t.artist, Some(t)),
+                Item::Playlist { title, subtitle, .. } => (title, subtitle, None),
+            };
+            if let Some(t) = track {
+                c.n_tracks += 1;
+                if c.mosaic.len() < 4 && !c.mosaic.contains(&t.id) {
+                    c.mosaic.push(t.id.clone());
+                }
+            }
+            if f.is_empty() || a.to_lowercase().contains(&f) || b.to_lowercase().contains(&f) {
+                c.visible.push(i);
+                if let Some(t) = track {
+                    c.shown_tracks += 1;
+                    match t.duration {
+                        Some(d) => c.secs += d,
+                        None => c.no_dur += 1,
+                    }
+                }
+            }
+        }
+        if c.mosaic.len() < 4 {
+            c.mosaic.truncate(1);
+        }
+        c
+    }
+
+    /// Sous-titre de l'en-tête : « 10 titres · 33 min » ; avec un filtre, « 3 sur 10 titres » et la durée de ces 3
+    fn info(&self, with_total: bool) -> String {
+        let mut s = if self.shown_tracks == self.n_tracks {
+            tracks_label(self.n_tracks)
+        } else {
+            trf("{} sur {}", &[&self.shown_tracks.to_string(), &tracks_label(self.n_tracks)])
+        };
+        if let Some(d) = total_label(self.secs, self.no_dur, self.shown_tracks).filter(|_| with_total) {
+            s += " · ";
+            s += &d;
+        }
+        s
+    }
+}
+
+/// Caches d'affichage (l'interface est dessinée par un seul fil)
+#[derive(Default)]
+struct UiState {
+    list: Rc<ListCache>,
+    /// État hors ligne de la liste affichée : (clé, relevé à, état)
+    offline: Option<(String, Instant, Status)>,
+    /// Session présente : (relevé à, connexion en cours, réponse)
+    cookies: Option<(Instant, bool, bool)>,
+    /// Titre en cours au dernier relevé de l'historique, et relecture différée
+    recent_id: String,
+    recent_due: Option<Instant>,
+    /// Durée du reste de la file : (longueur, rang en cours, titre suivant, dernier titre, relevé à, résultat)
+    queue: Option<(usize, usize, String, String, Instant, (f64, usize))>,
+}
+
+thread_local! {
+    static UI: RefCell<UiState> = RefCell::default();
+}
+
+fn copy_status(s: &Status) -> Status {
+    match *s {
+        Status::None => Status::None,
+        Status::Queued => Status::Queued,
+        Status::Running { done, total } => Status::Running { done, total },
+        Status::Saved { missing } => Status::Saved { missing },
+    }
+}
+
+/// Clé de `offline_delete` pour la confirmation de « Vider » le cache audio (aucune liste ne porte ce nom)
+const CONFIRM_CACHE: &str = "\0cache";
+
+/// Opacité d'une vignette : fondu de 150 ms à son arrivée, plus aucun redessin ensuite
+fn thumb_alpha(ctx: &egui::Context, id: &str, loaded: bool) -> u8 {
+    (ctx.animate_bool_with_time(egui::Id::unique(("thumb", id)), loaded, 0.15) * 255.0) as u8
 }
 
 /// Sous cette largeur, les lignes de la liste passent en version compacte
@@ -65,7 +267,8 @@ enum PalAction {
     ToggleQueue,
     UpdateYtdlp,
     Playlist(SavedPlaylist),
-    PlayTrack(Vec<Track>, usize),
+    /// Index dans `results` : la liste n'est clonée qu'à l'exécution
+    PlayTrack(usize),
 }
 
 struct PalItem {
@@ -73,6 +276,8 @@ struct PalItem {
     icon: Icon,
     title: String,
     hint: String,
+    /// Lettres trouvées dans `title` (octets), affichées en gras
+    hl: Option<(usize, usize)>,
     action: PalAction,
 }
 
@@ -98,13 +303,7 @@ impl App {
         // Messages : tout passe par des notifications discrètes
         if !self.error.is_empty() {
             let msg = std::mem::take(&mut self.error);
-            let kind = if msg.contains("impossible") || msg.contains("introuvable") || msg.contains("refus") || msg.contains("Échec") || msg.contains("failed") || msg.contains("Couldn't") || msg.contains("unavailable") {
-                ToastKind::Warn
-            } else if msg.contains("connecté") || msg.contains("ajouté") || msg.contains("importée") || msg.contains("connected") || msg.contains("added to") || msg.contains("imported") {
-                ToastKind::Success
-            } else {
-                ToastKind::Info
-            };
+            let kind = toast_kind(&msg);
             self.toast(msg, kind);
         }
         if st.status != self.last_status {
@@ -124,6 +323,10 @@ impl App {
             self.queue_panel(ui, st);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            // « Confirmer ? » du cache : oublié en quittant les Réglages
+            if !matches!(self.view, View::Settings) && self.offline_delete.as_deref() == Some(CONFIRM_CACHE) {
+                self.offline_delete = None;
+            }
             match self.view {
                 View::Home => self.home_view(ui, &ctx, st),
                 View::List => self.list_view(ui, &ctx, playing),
@@ -150,13 +353,12 @@ impl App {
         };
         // Transition douce de l'accent quand le titre change
         let cur = k::theme();
-        let step = |a: Color32, b: Color32| if a == b { b } else { k::mix(a, b, 0.14) };
+        let step = |a: Color32, b: Color32| k::approach(a, b, 0.14);
         let next = k::Theme { accent: step(cur.accent, target.accent), g1: step(cur.g1, target.g1), g2: step(cur.g2, target.g2), colorful: target.colorful };
-        let done = |a: Color32, b: Color32| (a.r() as i32 - b.r() as i32).abs() + (a.g() as i32 - b.g() as i32).abs() + (a.b() as i32 - b.b() as i32).abs() < 6;
-        let next = if done(next.accent, target.accent) && done(next.g1, target.g1) && done(next.g2, target.g2) { target } else {
+        // `approach` arrive exactement sur la cible : on ne redessine que tant qu'il reste du chemin
+        if next != target {
             ctx.request_repaint_after(Duration::from_millis(16));
-            next
-        };
+        }
         k::set_theme(ctx, next);
     }
 
@@ -247,10 +449,10 @@ impl App {
                     self.view = View::Home;
                     self.selected_nav.clear();
                 }
-                if k::nav_item(ui, tr("Titres likés"), Some(Icon::Heart), self.view == View::List && self.selected_nav == tr("Titres likés")).clicked() {
+                if k::nav_item(ui, tr("Titres likés"), Some(Icon::Heart), self.view == View::List && self.source == Some(Source::Liked)).clicked() {
                     self.open_liked(ctx);
                 }
-                if k::nav_item(ui, tr("Historique"), Some(Icon::Clock), self.view == View::List && self.selected_nav == tr("Historique")).clicked() {
+                if k::nav_item(ui, tr("Historique"), Some(Icon::Clock), self.view == View::List && self.source == Some(Source::History)).clicked() {
                     self.open_history(ctx);
                 }
                 ui.add_space(14.0);
@@ -291,12 +493,13 @@ impl App {
                     });
                 }
                 if self.show_add && self.add_mode == 1 {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_pl_url).hint_text(tr("URL de la playlist")).desired_width(f32::INFINITY));
-                    ui.add(egui::TextEdit::singleline(&mut self.new_pl_name).hint_text(tr("Nom")).desired_width(f32::INFINITY));
+                    let r1 = ui.add(egui::TextEdit::singleline(&mut self.new_pl_url).hint_text(tr("URL de la playlist")).desired_width(f32::INFINITY));
+                    let r2 = ui.add(egui::TextEdit::singleline(&mut self.new_pl_name).hint_text(tr("Nom")).desired_width(f32::INFINITY));
+                    let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if k::button(ui, tr("Ajouter"), None, true).clicked() && !self.new_pl_url.trim().is_empty() {
+                        if (k::button(ui, tr("Ajouter"), None, true).clicked() || enter) && !self.new_pl_url.trim().is_empty() {
                             let name = if self.new_pl_name.trim().is_empty() { tr("Playlist").into() } else { self.new_pl_name.trim().to_string() };
-                            self.cfg.playlists.push(SavedPlaylist { name, url: self.new_pl_url.trim().to_string() });
+                            self.cfg.playlists.push(SavedPlaylist { name, url: self.new_pl_url.trim().to_string(), ..Default::default() });
                             self.cfg.save();
                             self.new_pl_name.clear();
                             self.new_pl_url.clear();
@@ -318,15 +521,23 @@ impl App {
                     .show(ui, |ui| {
                         for (i, p) in self.cfg.playlists.iter().enumerate() {
                             let sel = self.view == View::List && self.selected_nav == p.name;
-                            let r = k::nav_item_tinted(ui, &p.name, Some(Icon::List), sel, Some(k::pl_color(&p.name)));
+                            let icon = match self.yt.offline.status(&p.url, &[]) {
+                                Status::Running { .. } | Status::Queued => Icon::Download,
+                                Status::Saved { .. } => Icon::Check,
+                                Status::None => Icon::List,
+                            };
+                            let r = k::nav_item_tinted(ui, &p.name, Some(icon), sel, Some(k::pl_color(&p.name)));
                             if r.clicked() {
                                 open = Some((p.name.clone(), p.url.clone()));
                             }
                             r.context_menu(|ui| {
-                                if ui.button(tr("Retirer de la liste")).clicked() {
-                                    remove = Some(i);
-                                    ui.close();
-                                }
+                                // Deux temps, comme la suppression d'un téléchargement
+                                ui.menu_button(tr("Retirer de la liste"), |ui| {
+                                    if ui.button(tr("Confirmer ?")).clicked() {
+                                        remove = Some(i);
+                                        ui.close();
+                                    }
+                                });
                             });
                         }
                         if self.cfg.playlists.is_empty() {
@@ -337,7 +548,7 @@ impl App {
                 if let Some((n, u)) = open {
                     self.open_playlist(ctx, &n, &u);
                 }
-                if let Some(i) = remove {
+                if let Some(i) = remove.filter(|i| *i < self.cfg.playlists.len()) {
                     self.cfg.playlists.remove(i);
                     self.cfg.save();
                 }
@@ -363,7 +574,7 @@ impl App {
                         }
                         ui.add_space(4.0);
                     }
-                    let connected = self.yt.has_cookies();
+                    let connected = self.connected();
                     let label = if self.login_running { tr("Connexion…") } else if connected { tr("Compte connecté") } else { tr("Se connecter") };
                     let r = k::nav_item(ui, label, Some(Icon::User), false);
                     // Pastille d'état
@@ -383,15 +594,35 @@ impl App {
     // ------------------------------------------------------------------ Accueil
 
     fn home_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, st: &Shared) {
-        // Écoutés récemment : relu de temps en temps (petit fichier, 50 titres max)
-        if self.recent_at.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        // Écoutés récemment : relu quand le titre en cours change, puis une fois 1,5 s après
+        // (le lecteur écrit l'historique de son côté, juste après le changement)
+        let cur = st.index.and_then(|i| st.queue.get(i)).map_or("", |t| t.id.as_str());
+        let changed = UI.with(|u| {
+            let mut u = u.borrow_mut();
+            let now = Instant::now();
+            if u.recent_id != cur {
+                u.recent_id = cur.to_string();
+                u.recent_due = Some(now + Duration::from_millis(1500));
+                ctx.request_repaint_after(Duration::from_millis(1600));
+                true
+            } else if u.recent_due.is_some_and(|d| d <= now) {
+                u.recent_due = None;
+                true
+            } else {
+                // egui oublie le délai dès qu'une autre image passe avant : le redemander
+                if let Some(d) = u.recent_due {
+                    ctx.request_repaint_after(d - now);
+                }
+                false
+            }
+        });
+        if self.recent_at.is_none() || (changed && self.demo.is_none()) {
             self.recent = crate::history::load();
             self.recent.truncate(12);
             self.recent_at = Some(std::time::Instant::now());
         }
-        let mut go_liked = false;
-        let mut go_history = false;
         let mut find = false;
+        let mut import = false;
         let mut open_pl: Option<SavedPlaylist> = None;
         let mut play_recent: Option<usize> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -403,35 +634,51 @@ impl App {
                 // En cours : grande carte aux couleurs de la pochette
                 if let Some(t) = st.index.and_then(|i| st.queue.get(i)).cloned() {
                     self.now_playing_card(ui, &t, st);
-                    ui.add_space(14.0);
+                    ui.add_space(16.0);
                 }
 
-                // Raccourcis
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                    let cols = ((ui.available_width() + 10.0) / 204.0).floor().clamp(1.0, 3.0);
-                    let w = (ui.available_width() - (cols - 1.0) * 10.0) / cols;
-                    go_liked = quick_card(ui, w, Icon::Heart, tr("Titres likés"), tr("Toute ta bibliothèque"), k::PINK).clicked();
-                    go_history = quick_card(ui, w, Icon::Clock, tr("Historique"), tr("Tes 50 derniers titres"), k::VIOLET).clicked();
-                    find = quick_card(ui, w, Icon::Search, tr("Rechercher"), tr("Titres, artistes, albums"), k::CYAN).clicked();
-                });
+                // Rien à montrer encore (ni historique, ni playlist) : de quoi commencer
+                if self.recent.is_empty() && self.cfg.playlists.is_empty() {
+                    k::card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(tr("Ta musique apparaîtra ici.")).font(k::bold(14.0)).color(TEXT));
+                        ui.label(RichText::new(tr("Cherche un titre ou importe tes playlists pour commencer.")).size(12.5).color(TEXT_WEAK));
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            find = k::button(ui, tr("Rechercher"), Some(Icon::Search), true).clicked();
+                            import = k::button(ui, tr("Importer mes playlists"), Some(Icon::Download), false).clicked();
+                        });
+                    });
+                }
 
                 // Écoutés récemment : rangée de pochettes
                 if !self.recent.is_empty() {
-                    ui.add_space(30.0);
+                    ui.add_space(14.0);
                     k::section_label(ui, tr("Écoutés récemment"));
                     ui.add_space(8.0);
-                    egui::ScrollArea::horizontal().id_salt("recent").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            for i in 0..self.recent.len() {
-                                let t = self.recent[i].clone();
-                                if self.cover_tile(ui, &t).clicked() {
-                                    play_recent = Some(i);
-                                }
-                            }
-                        });
-                    });
+                    let out = ui
+                        .scope(|ui| {
+                            // Au survol, la molette verticale fait défiler la rangée ; au bout, egui la rend à la page
+                            ui.style_mut().always_scroll_the_only_direction = true;
+                            egui::ScrollArea::horizontal().id_salt("recent").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 14.0;
+                                    for i in 0..self.recent.len() {
+                                        let t = self.recent[i].clone();
+                                        if self.cover_tile(ui, &t).clicked() {
+                                            play_recent = Some(i);
+                                        }
+                                    }
+                                });
+                            })
+                        })
+                        .inner;
+                    // Fondu à droite tant qu'il reste des pochettes cachées
+                    // (inner_rect a une hauteur nulle ici : la hauteur vient du contenu)
+                    let view = out.inner_rect;
+                    if out.state.clamped_offset().x + view.width() < out.content_size.x - 1.0 {
+                        fade_right(ui.painter(), Rect::from_min_size(egui::pos2(view.right() - 48.0, view.top()), egui::vec2(48.0, out.content_size.y)));
+                    }
                 }
 
                 // Playlists : grille de tuiles colorées
@@ -440,33 +687,35 @@ impl App {
                     k::section_label(ui, tr("Tes playlists"));
                     ui.add_space(8.0);
                     let cols = ((ui.available_width() + 10.0) / 210.0).floor().max(1.0);
-                    let w = (ui.available_width() - (cols - 1.0) * 10.0) / cols;
+                    let w = ((ui.available_width() - 1.0 - (cols - 1.0) * 10.0) / cols).floor();
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                        for p in self.cfg.playlists.clone() {
-                            if playlist_tile(ui, w, &p.name).clicked() {
-                                open_pl = Some(p);
+                        for i in 0..self.cfg.playlists.len() {
+                            if self.playlist_tile(ui, w, i).clicked() {
+                                open_pl = self.cfg.playlists.get(i).cloned();
                             }
                         }
                     });
                 }
 
-                // Raccourcis clavier, discrets
+                // Raccourcis clavier, discrets, sur une seule ligne : ceux qui ne tiennent pas sont omis
                 ui.add_space(30.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(18.0, 8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(16.0, 8.0);
                     for (keys, what) in [
                         (&["Ctrl", "K"][..], tr("Rechercher")),
                         (&[tr("Espace")][..], tr("Lecture / pause")),
                         (&["Ctrl", "→"][..], tr("Titre suivant")),
-                        (&["← →"][..], tr("Reculer / avancer de 5 s")),
+                        (&["← →"][..], "± 5 s"),
                         (&["Ctrl", "↑ ↓"][..], tr("Volume")),
                         (&["L"][..], tr("J'aime")),
                         (&["M"][..], tr("Mini-lecteur")),
                     ] {
-                        // Largeur mesurée d'avance : touches et libellé passent à la ligne ensemble
                         let text = k::truncated(ui, what, k::regular(12.0), TEXT_FAINT, f32::INFINITY);
                         let keys_w: f32 = keys.iter().map(|t| k::truncated(ui, t, k::regular(11.0), TEXT_WEAK, f32::INFINITY).size().x + 14.0).sum();
+                        if keys_w + text.size().x > ui.available_width() {
+                            break;
+                        }
                         ui.allocate_ui_with_layout(egui::vec2(keys_w + text.size().x, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for key in keys {
@@ -478,14 +727,11 @@ impl App {
                 });
             });
         });
-        if go_liked {
-            self.open_liked(ctx);
-        }
-        if go_history {
-            self.open_history(ctx);
-        }
         if find {
             self.open_palette();
+        }
+        if import {
+            self.import_playlists(ctx);
         }
         if let Some(i) = play_recent {
             let _ = self.tx.send(Cmd::PlayList(self.recent.clone(), i));
@@ -517,7 +763,7 @@ impl App {
             }
             None => {
                 p.rect_filled(cover, 10.0, SURFACE_2);
-                k::paint_icon_at(p, cover.shrink(34.0), Icon::Bars, TEXT_FAINT);
+                k::paint_icon_at(p, cover.shrink((side - 28.0) / 2.0), Icon::Note, TEXT_FAINT);
             }
         }
         let x = cover.right() + gap;
@@ -561,7 +807,7 @@ impl App {
             }
             None => {
                 ui.painter().rect_filled(cover, 10.0, SURFACE_2);
-                k::paint_icon_at(ui.painter(), cover.shrink(50.0), Icon::Bars, TEXT_FAINT);
+                k::paint_icon_at(ui.painter(), cover.shrink(50.0), Icon::Note, TEXT_FAINT);
             }
         }
         let p = ui.painter();
@@ -572,9 +818,11 @@ impl App {
             k::paint_icon_at(p, c.shrink(11.0).translate(egui::vec2(1.0, 0.0)), Icon::Play, Color32::from_rgb(10, 10, 12));
         }
         let g = k::truncated(ui, &t.title, k::bold(12.5), TEXT, W);
+        let cut = g.elided;
         ui.painter().galley(egui::pos2(rect.left(), cover.bottom() + 8.0), g, TEXT);
         let g = k::truncated(ui, &t.artist, k::regular(11.5), TEXT_WEAK, W);
         ui.painter().galley(egui::pos2(rect.left(), cover.bottom() + 26.0), g, TEXT_WEAK);
+        let resp = if cut { resp.on_hover_text(&t.title) } else { resp };
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -597,44 +845,40 @@ impl App {
                 .desired_width(width)
                 .margin(egui::vec2(8.0, 5.0)),
         );
-        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Échap : egui a déjà retiré le focus quand on arrive ici
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.filter.clear();
+            ui.ctx().request_repaint(); // la liste de cette image est encore filtrée
         }
     }
 
     fn list_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, playing: Option<&Track>) {
-        let tracks = self.tracks_of_results();
-        // Lignes visibles selon le filtre (titre, artiste, nom de playlist)
-        let f = self.filter.trim().to_lowercase();
-        let visible: Vec<usize> = (0..self.results.len())
-            .filter(|&i| {
-                f.is_empty()
-                    || match &self.results[i] {
-                        Item::Track(t) => t.title.to_lowercase().contains(&f) || t.artist.to_lowercase().contains(&f),
-                        Item::Playlist { title, subtitle, .. } => title.to_lowercase().contains(&f) || subtitle.to_lowercase().contains(&f),
-                    }
-            })
-            .collect();
-        let shown: Vec<Track> = if f.is_empty() {
-            tracks.clone()
-        } else {
-            visible.iter().filter_map(|&i| if let Item::Track(t) = &self.results[i] { Some(t.clone()) } else { None }).collect()
-        };
+        // Lignes visibles selon le filtre, numéros et compteurs : recalculés seulement si la liste ou le filtre change
+        let (cache, rebuilt) = self.list_cache();
+        if rebuilt {
+            self.remember_playlist(&cache);
+        }
         let searching = self.search.is_some();
         // En-tête : onglets en recherche, et filtre sur sa propre ligne quand la place manque
         let full = ui.max_rect();
         let small = full.width() < 480.0;
         let margin = if small { 16.0 } else { 28.0 };
-        let filter_row = full.width() < 640.0 && self.filter_visible();
-        let header_h = 64.0 + if searching { 40.0 } else { 0.0 } + if filter_row { 40.0 } else { 0.0 };
+        let filter_row = full.width() < 760.0 && self.filter_visible();
+        // Pochettes de la liste dans l'en-tête (pas pour une recherche, ni quand la place manque)
+        let mosaic = !searching && !small && !cache.mosaic.is_empty();
+        let title_h = if mosaic { 80.0 } else { 64.0 };
+        let header_h = title_h + if searching { 40.0 } else { 0.0 } + if filter_row { 40.0 } else { 0.0 };
         let header = Rect::from_min_size(full.min, egui::vec2(full.width(), header_h));
-        let title_rect = Rect::from_min_size(header.min, egui::vec2(header.width(), 64.0));
+        // Grande fenêtre : l'en-tête et les lignes tiennent dans une colonne centrée ;
+        // la zone de défilement, elle, garde toute la largeur (molette et barre au bord)
+        let col = center_x(header, LIST_W + 2.0 * margin);
+        let title_rect = Rect::from_min_size(col.min, egui::vec2(col.width(), title_h));
         // Actions qui changent la liste : faites après le dessin (les index calculés plus haut restent valables)
         let mut new_tab = None;
         let mut go_back = false;
         let mut retry = false;
         if let Some(sel) = self.search.as_ref().map(|s| s.tab) {
-            let tabs_rect = Rect::from_min_size(egui::pos2(header.left() + margin, title_rect.bottom() - 4.0), egui::vec2(header.width() - 2.0 * margin, 36.0));
+            let tabs_rect = Rect::from_min_size(egui::pos2(col.left() + margin, title_rect.bottom() - 4.0), egui::vec2(col.width() - 2.0 * margin, 36.0));
             let mut clicked = None;
             ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
                 ui.horizontal_centered(|ui| {
@@ -645,7 +889,7 @@ impl App {
             new_tab = clicked.filter(|i| *i != sel);
         }
         if filter_row {
-            let r = Rect::from_min_size(egui::pos2(header.left() + margin, header.bottom() - 42.0), egui::vec2(header.width() - 2.0 * margin, 34.0));
+            let r = Rect::from_min_size(egui::pos2(col.left() + margin, header.bottom() - 42.0), egui::vec2(col.width() - 2.0 * margin, 34.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
                 ui.horizontal_centered(|ui| self.filter_field(ui, r.width()));
             });
@@ -653,7 +897,7 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(title_rect.shrink2(egui::vec2(margin, 0.0))), |ui| {
             // Boutons d'abord (à droite) : le titre prend la place qui reste
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !shown.is_empty() {
+                if cache.shown_tracks > 0 {
                     let label = |l| if small { "" } else { l };
                     let mut play = k::button(ui, label(tr("Tout lire")), Some(Icon::Play), true);
                     let mut mix = k::button(ui, label(tr("Aléatoire")), Some(Icon::Shuffle), false);
@@ -662,14 +906,17 @@ impl App {
                         mix = mix.on_hover_text(tr("Aléatoire"));
                     }
                     if play.clicked() {
-                        let _ = self.tx.send(Cmd::PlayList(shown.clone(), 0));
+                        let _ = self.tx.send(Cmd::PlayList(self.shown_tracks(&cache), 0));
                     }
                     if mix.clicked() {
-                        let mut t = shown.clone();
+                        let mut t = self.shown_tracks(&cache);
                         crate::shuffle(&mut t);
                         let _ = self.tx.send(Cmd::PlayList(t, 0));
                         let _ = self.tx.send(Cmd::SetShuffled(true));
                     }
+                }
+                if !searching {
+                    self.offline_buttons(ui, cache.n_tracks, small);
                 }
                 if self.filter_visible() && !filter_row {
                     ui.add_space(6.0);
@@ -680,13 +927,32 @@ impl App {
                         go_back = k::icon_button(ui, Icon::Back, 28.0, TEXT_WEAK).on_hover_text(format!("{} (Alt ←)", tr("Retour"))).clicked();
                     }
                     let busy = self.busy || self.importing;
-                    let count = (!tracks.is_empty()).then(|| k::truncated(ui, &trf("{} titres", &[&tracks.len().to_string()]), k::regular(12.5), TEXT_WEAK, f32::INFINITY));
+                    if mosaic {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), Sense::hover());
+                        self.mosaic(ui, r, &cache.mosaic, 8);
+                        ui.add_space(6.0);
+                        // Titre et, dessous, nombre de titres et durée totale
+                        let w = (ui.available_width() - if busy { 28.0 } else { 0.0 }).max(40.0);
+                        let title = k::truncated(ui, self.list_title(), k::bold(20.0), TEXT, w);
+                        let sub = k::truncated(ui, &cache.info(true), k::regular(12.5), TEXT_WEAK, w);
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(title.size().x.max(sub.size().x), 46.0), Sense::hover());
+                        if title.elided {
+                            resp.on_hover_text(self.list_title());
+                        }
+                        ui.painter().galley(r.min, title, TEXT);
+                        ui.painter().galley(egui::pos2(r.left(), r.top() + 29.0), sub, TEXT_WEAK);
+                        if busy {
+                            ui.spinner();
+                        }
+                        return;
+                    }
+                    let count = (cache.n_tracks > 0).then(|| k::truncated(ui, &cache.info(false), k::regular(12.5), TEXT_WEAK, f32::INFINITY));
                     let reserved = count.as_ref().map_or(0.0, |g| g.size().x + 8.0) + if busy { 28.0 } else { 0.0 };
-                    let title = k::truncated(ui, &self.results_title, k::bold(if small { 17.0 } else { 20.0 }), TEXT, ui.available_width() - reserved);
+                    let title = k::truncated(ui, self.list_title(), k::bold(if small { 17.0 } else { 20.0 }), TEXT, ui.available_width() - reserved);
                     let cut = title.elided;
                     let r = ui.label(title);
                     if cut {
-                        r.on_hover_text(&self.results_title);
+                        r.on_hover_text(self.list_title());
                     }
                     if let Some(g) = count {
                         ui.label(g);
@@ -717,6 +983,7 @@ impl App {
             // Ligne des colonnes
             ui.add_space(8.0);
             let (cols, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
+            let cols = center_x(cols, LIST_W + 24.0);
             let narrow = cols.width() < NARROW_ROWS;
             let p = ui.painter();
             if !narrow {
@@ -724,15 +991,19 @@ impl App {
             }
             p.text(egui::pos2(cols.left() + if narrow { 54.0 } else { 92.0 }, cols.center().y), egui::Align2::LEFT_CENTER, tr("TITRE"), k::bold(10.5), TEXT_WEAK);
             p.text(egui::pos2(cols.right() - if narrow { 40.0 } else { 96.0 }, cols.center().y), egui::Align2::RIGHT_CENTER, tr("DURÉE"), k::bold(10.5), TEXT_WEAK);
+            // Même condition que la colonne des lignes ; affiché dès qu'un tempo est connu
+            if cols.width() >= 480.0 && !self.bpm.is_empty() && cache.n_tracks > 0 {
+                p.text(egui::pos2(cols.right() - 150.0, cols.center().y), egui::Align2::RIGHT_CENTER, "BPM", k::bold(10.5), TEXT_WEAK);
+            }
             ui.add_space(2.0);
-            if visible.is_empty() {
+            if cache.visible.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(tr("Aucun résultat")).size(14.0).color(TEXT_WEAK));
                 });
                 return;
             }
-            self.track_rows(ui, ctx, &tracks, &visible, playing);
+            self.track_rows(ui, ctx, &cache, playing);
         });
         if go_back {
             self.go_back(ctx);
@@ -743,21 +1014,174 @@ impl App {
         }
     }
 
-    fn track_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tracks: &[Track], visible: &[usize], playing: Option<&Track>) {
-        let mut track_idx = Vec::with_capacity(self.results.len());
-        let mut n = 0;
-        for it in &self.results {
-            track_idx.push(n);
-            if matches!(it, Item::Track(_)) {
-                n += 1;
+    /// En-tête d'une liste : télécharger, progression, annuler, supprimer
+    fn offline_buttons(&mut self, ui: &mut egui::Ui, n_tracks: usize, small: bool) {
+        let Some(key) = self.source.as_ref().and_then(crate::offline_key).map(str::to_string) else { return };
+        let label = |l: &'static str| if small { "" } else { l };
+        let mut start = false;
+        let mut acted = false;
+        match self.offline_status(ui.ctx(), &key) {
+            Status::None if n_tracks > 0 => {
+                start = k::button(ui, label(tr("Télécharger")), Some(Icon::Download), false).on_hover_text(tr("Garder pour l'écoute hors ligne")).clicked();
+            }
+            Status::None => {}
+            Status::Queued => {
+                if k::button(ui, label(tr("Annuler")), Some(Icon::Close), false).on_hover_text(tr("En attente d'un autre téléchargement")).clicked() {
+                    self.yt.offline.cancel(&key);
+                    acted = true;
+                }
+            }
+            Status::Running { done, total } => {
+                let paused = self.yt.cooldown_left().is_some();
+                if k::button(ui, label(tr("Annuler")), Some(Icon::Close), false).on_hover_text(tr("Arrêter le téléchargement")).clicked() {
+                    self.yt.offline.cancel(&key);
+                    acted = true;
+                }
+                let text = RichText::new(format!("{done}/{total}")).size(12.5).color(TEXT_WEAK);
+                let r = ui.label(text);
+                if paused {
+                    r.on_hover_text(tr("YouTube demande une pause : le téléchargement reprendra tout seul."));
+                }
+                ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(if small { 40.0 } else { 70.0 }).desired_height(4.0).fill(k::accent()));
+            }
+            Status::Saved { missing } => {
+                let sure = self.offline_delete.as_deref() == Some(key.as_str());
+                let text = if sure { tr("Confirmer ?") } else { label(tr("Supprimer")) };
+                if k::button(ui, text, Some(Icon::Close), false).on_hover_text(tr("Supprimer le téléchargement")).clicked() {
+                    if sure {
+                        self.yt.offline.delete(&key);
+                        self.offline_delete = None;
+                        acted = true;
+                    } else {
+                        self.offline_delete = Some(key.clone());
+                    }
+                }
+                if missing > 0 {
+                    let text = trf("Compléter ({})", &[&missing.to_string()]);
+                    start = k::button(ui, if small { "" } else { &text }, Some(Icon::Download), false).on_hover_text(&text).clicked();
+                } else {
+                    k::paint_icon(ui, Icon::Check, 14.0, k::accent());
+                }
             }
         }
+        // Mode démo : aucune vraie requête
+        if start && self.demo.is_none() {
+            let ctx = ui.ctx().clone();
+            crate::offline::download(&self.yt, &self.api, &key, self.list_title(), self.tracks_of_results(), move || ctx.request_repaint_after(Duration::from_millis(200)));
+            acted = true;
+        }
+        // L'état vient de changer : on le relit à la prochaine image
+        if acted {
+            forget_offline_status();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// État hors ligne de la liste affichée, relu au plus 5 fois par seconde pendant un téléchargement
+    /// et une fois par seconde sinon (le compte des titres manquants se fait sous verrou)
+    fn offline_status(&self, ctx: &egui::Context, key: &str) -> Status {
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            if let Some((k, at, s)) = &u.offline {
+                let moving = matches!(s, Status::Running { .. } | Status::Queued);
+                if k == key && at.elapsed() < Duration::from_millis(if moving { 200 } else { 1000 }) {
+                    if moving {
+                        ctx.request_repaint_after(Duration::from_millis(200));
+                    }
+                    return copy_status(s);
+                }
+            }
+            // Sans les titres d'abord (aucun clonage) ; le compte des manquants seulement pour une liste gardée
+            let mut s = self.yt.offline.status(key, &[]);
+            if matches!(s, Status::Saved { .. }) {
+                s = self.yt.offline.status(key, &self.tracks_of_results());
+            }
+            u.offline = Some((key.to_string(), Instant::now(), copy_status(&s)));
+            s
+        })
+    }
+
+    /// Cache de la liste affichée, et vrai s'il vient d'être refait (liste ou filtre changé)
+    fn list_cache(&self) -> (Rc<ListCache>, bool) {
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            let rebuilt = !u.list.fresh(&self.results, &self.filter);
+            if rebuilt {
+                u.list = Rc::new(ListCache::build(&self.results, &self.filter));
+                u.offline = None;
+            }
+            (u.list.clone(), rebuilt)
+        })
+    }
+
+    /// Note les pochettes et le nombre de titres de la playlist enregistrée qu'on vient de charger
+    /// (pour sa tuile de l'accueil) : seulement quand la liste change, et écrit seulement si c'est nouveau
+    fn remember_playlist(&mut self, c: &ListCache) {
+        let Some(Source::Playlist(url)) = &self.source else { return };
+        if self.search.is_some() || !self.filter.is_empty() || c.n_tracks == 0 || url.is_empty() || self.demo.is_some() {
+            return;
+        }
+        // Copie hors ligne, peut-être partielle : on attend la réponse de YouTube
+        if self.busy || self.load_error {
+            return;
+        }
+        let count = Some(c.n_tracks.min(u32::MAX as usize) as u32);
+        let Some(p) = self.cfg.playlists.iter_mut().find(|p| p.url == *url) else { return };
+        if p.count != count || p.covers != c.mosaic {
+            p.count = count;
+            p.covers = c.mosaic.clone();
+            self.cfg.save();
+        }
+    }
+
+    /// Titre de la liste : d'après la source quand elle a un nom traduit (il suit la langue)
+    fn list_title(&self) -> &str {
+        match self.source {
+            Some(Source::Liked) => tr("Titres likés"),
+            Some(Source::History) => tr("Historique"),
+            _ => &self.results_title,
+        }
+    }
+
+    /// Titres visibles (filtre appliqué), clonés au clic seulement
+    fn shown_tracks(&self, c: &ListCache) -> Vec<Track> {
+        c.visible.iter().filter_map(|&i| if let Some(Item::Track(t)) = self.results.get(i) { Some(t.clone()) } else { None }).collect()
+    }
+
+    /// Lit la liste affichée à partir de la ligne `ri` de `results` : tout est relu au moment du clic
+    fn play_result(&self, ri: usize) {
+        if !matches!(self.results.get(ri), Some(Item::Track(_))) {
+            return;
+        }
+        let at = self.results.iter().take(ri).filter(|i| matches!(i, Item::Track(_))).count();
+        let _ = self.tx.send(Cmd::PlayList(self.tracks_of_results(), at));
+    }
+
+    /// Session présente ? Réponse gardée 1 s (has_cookies lit le disque), relue dès que la connexion démarre ou finit
+    fn connected(&self) -> bool {
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            match u.cookies {
+                Some((at, running, ok)) if running == self.login_running && at.elapsed() < Duration::from_secs(1) => ok,
+                _ => {
+                    let ok = self.yt.has_cookies();
+                    u.cookies = Some((Instant::now(), self.login_running, ok));
+                    ok
+                }
+            }
+        })
+    }
+
+    fn track_rows(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cache: &ListCache, playing: Option<&Track>) {
+        let visible = &cache.visible;
+        let mut play_req: Option<usize> = None;
         let playing_id = playing.map(|t| t.id.as_str());
         let paused = self.shared.lock().unwrap().paused;
         let row_h = 48.0;
         // Liste étroite : ni numéro, ni tempo, ni bouton « file » (il reste dans le clic droit)
-        let narrow = ui.available_width() < NARROW_ROWS;
-        let show_bpm = ui.available_width() >= 480.0;
+        let row_w = ui.available_width().min(LIST_W + 24.0);
+        let narrow = row_w < NARROW_ROWS;
+        let show_bpm = row_w >= 480.0;
         let thumb_x = if narrow { 8.0 } else { 44.0 };
         let mut open: Option<(String, String)> = None;
         let mut like: Option<Track> = None;
@@ -770,16 +1194,15 @@ impl App {
         let (results, tx, thumbs, liked, playlists) = (&self.results, &self.tx, &mut self.thumbs, &self.liked, &self.cfg.playlists);
 
         egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show_rows(ui, row_h, visible.len(), |ui, range| {
-            for ri in range.map(|k| visible[k]) {
+            for ri in range.filter_map(|k| visible.get(k).copied()) {
+                let Some(item) = results.get(ri) else { continue };
                 // Identité = le titre, pas la position : un menu ou un clic ne peut pas passer à un autre titre
-                let key = match &results[ri] {
-                    Item::Track(t) => &t.id,
-                    Item::Playlist { url, .. } => url,
-                };
-                let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), row_h));
+                let key = item_key(item);
+                let (_, slot) = ui.allocate_space(egui::vec2(ui.available_width(), row_h));
+                let rect = center_x(slot, LIST_W + 24.0);
                 let resp = ui.interact(rect, ui.scope_id().with(("row", ri, key)), Sense::click());
                 let hovered = resp.hovered();
-                match &results[ri] {
+                match item {
                     Item::Track(t) => {
                         let cur = playing_id == Some(t.id.as_str());
                         if cur {
@@ -799,23 +1222,26 @@ impl App {
                         } else if hovered {
                             k::paint_icon_at(&p, num.shrink(1.0), Icon::Play, TEXT);
                         } else {
-                            p.text(num.center(), egui::Align2::CENTER_CENTER, format!("{}", track_idx[ri] + 1), k::regular(12.0), if cur { k::accent() } else { TEXT_WEAK });
+                            p.text(num.center(), egui::Align2::CENTER_CENTER, format!("{}", cache.track_idx.get(ri).copied().unwrap_or(ri) + 1), k::regular(12.0), if cur { k::accent() } else { TEXT_WEAK });
                         }
                         // Vignette
                         let th = Rect::from_min_size(egui::pos2(rect.left() + thumb_x, cy - 17.0), egui::vec2(34.0, 34.0));
-                        match thumbs.thumb(&t.id) {
-                            Some(a) => {
-                                egui::Image::new(&a.tex).corner_radius(4.0).paint_at(ui, th);
-                            }
-                            None => {
-                                p.rect_filled(th, 4.0, SURFACE_2);
-                            }
+                        let art = thumbs.thumb(&t.id);
+                        let a = thumb_alpha(ctx, &t.id, art.is_some());
+                        if a < 255 {
+                            p.rect_filled(th, 4.0, SURFACE_2);
+                        }
+                        if let Some(art) = art {
+                            egui::Image::new(&art.tex).corner_radius(4.0).tint(Color32::from_white_alpha(a)).paint_at(ui, th);
                         }
                         // Titre + artiste
                         let tx0 = th.right() + 12.0;
                         let text_w = rect.right() - if narrow { 84.0 } else if show_bpm { 180.0 } else { 146.0 } - tx0;
                         let g1 = k::truncated(ui, &t.title, k::regular(13.0), if cur { k::accent() } else { TEXT }, text_w);
                         let g2 = k::truncated(ui, &t.artist, k::regular(12.0), TEXT_WEAK, text_w);
+                        if g1.elided {
+                            resp.clone().on_hover_text(&t.title);
+                        }
                         p.galley(egui::pos2(tx0, cy - 16.0), g1, TEXT);
                         // Artiste cliquable : ouvre sa page
                         let ar_rect = Rect::from_min_size(egui::pos2(tx0, cy + 1.0), g2.size());
@@ -866,7 +1292,7 @@ impl App {
                             }
                         }
                         if !acted && !artist_click && resp.clicked() {
-                            let _ = tx.send(Cmd::PlayList(tracks.to_vec(), track_idx[ri]));
+                            play_req = Some(ri);
                         }
                         resp.context_menu(|ui| {
                             if ui.button(tr("Lire ensuite")).clicked() {
@@ -935,6 +1361,9 @@ impl App {
                 }
             }
         });
+        if let Some(ri) = play_req {
+            self.play_result(ri);
+        }
         if queued {
             self.toast(tr("Ajouté à la file"), ToastKind::Success);
         }
@@ -1078,9 +1507,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     ui.label(RichText::new(tr("À suivre")).font(k::bold(13.5)).color(TEXT));
-                    let left = st.index.map(|i| st.queue.len().saturating_sub(i + 1)).unwrap_or(st.queue.len());
-                    if left > 0 {
-                        ui.label(RichText::new(format!("{left}")).size(12.0).color(TEXT_FAINT));
+                    // Sans titre en cours, le nombre reste ici ; sinon il est sous « Ensuite »
+                    if st.index.is_none() && !st.queue.is_empty() {
+                        ui.label(RichText::new(st.queue.len().to_string()).size(12.0).color(TEXT_FAINT));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if k::icon_button(ui, Icon::Close, 22.0, TEXT_WEAK).on_hover_text(tr("Masquer la file")).clicked() {
@@ -1096,17 +1525,47 @@ impl App {
                     return;
                 }
                 let (tx, thumbs) = (&self.tx, &mut self.thumbs);
-                let start = st.index.unwrap_or(0).saturating_sub(1);
+                let c = st.index.filter(|&i| i < st.queue.len());
+                let start = c.unwrap_or(0).saturating_sub(1);
                 let row_h = 44.0;
-                let total = st.queue.len().saturating_sub(start);
+                // Titres à venir : ceux d'après le titre en cours (les titres déjà passés ne comptent pas)
+                let n_next = c.map_or(0, |c| st.queue.len() - c - 1);
+                // Intertitres « En cours » et « Ensuite », seulement quand un titre est en cours
+                let (h1, h2) = if c.is_some() { (22.0, if n_next > 0 { 28.0 } else { 0.0 }) } else { (0.0, 0.0) };
+                let top_of = |i: usize| {
+                    i.saturating_sub(start) as f32 * row_h + if c.is_some_and(|c| i >= c) { h1 } else { 0.0 } + if c.is_some_and(|c| i > c) { h2 } else { 0.0 }
+                };
+                let total_h = st.queue.len().saturating_sub(start) as f32 * row_h + h1 + h2;
+                let next_info = c.filter(|_| n_next > 0).map(|c| {
+                    let (secs, missing) = queue_rest(&st.queue, c);
+                    let mut s = tracks_label(n_next);
+                    if let Some(d) = total_label(secs, missing, n_next) {
+                        s += " · ";
+                        s += &d;
+                    }
+                    s
+                });
                 let mut drag = self.queue_drag.filter(|(from, _)| st.queue.get(*from).is_some_and(|t| t.id == self.queue_drag_id));
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, total, |ui, range| {
-                    for kk in range {
-                        let i = start + kk;
-                        let t = &st.queue[i];
-                        let cur = st.index == Some(i);
-                        let past = st.index.map(|c| i < c).unwrap_or(false);
-                        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), row_h));
+                // Hauteurs inégales (intertitres) : on place nous-mêmes les lignes visibles, comme le fait show_rows
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+                    let (_, content) = ui.allocate_space(egui::vec2(ui.available_width(), total_h));
+                    let first = start + ((vp.min.y - h1 - h2) / row_h).floor().max(0.0) as usize;
+                    let last = (start + (vp.max.y / row_h).ceil().max(0.0) as usize + 1).min(st.queue.len());
+                    if let Some(c) = c {
+                        let p = ui.painter();
+                        let y = content.top() + top_of(c) - h1 / 2.0 - 1.0;
+                        p.text(egui::pos2(content.left() + 6.0, y), egui::Align2::LEFT_CENTER, if st.paused { tr("EN PAUSE") } else { tr("EN COURS") }, k::bold(10.5), TEXT_FAINT);
+                        if let Some(info) = &next_info {
+                            let y = content.top() + top_of(c + 1) - h2 / 2.0 + 2.0;
+                            p.text(egui::pos2(content.left() + 6.0, y), egui::Align2::LEFT_CENTER, tr("ENSUITE"), k::bold(10.5), TEXT_FAINT);
+                            p.text(egui::pos2(content.right() - 6.0, y), egui::Align2::RIGHT_CENTER, info, k::regular(11.0), TEXT_WEAK);
+                        }
+                    }
+                    for i in first..last {
+                        let Some(t) = st.queue.get(i) else { continue };
+                        let cur = c == Some(i);
+                        let past = c.is_some_and(|c| i < c);
+                        let rect = Rect::from_min_size(egui::pos2(content.left(), content.top() + top_of(i)), egui::vec2(content.width(), row_h));
                         let resp = ui.interact(rect, ui.scope_id().with(("queue", i, &t.id)), Sense::click_and_drag());
                         // Glisser-déposer : on note le titre attrapé et la ligne survolée
                         if resp.drag_started() {
@@ -1114,7 +1573,9 @@ impl App {
                             self.queue_drag_id = t.id.clone();
                         }
                         if let (Some((from, _)), Some(p)) = (drag, ui.ctx().pointer_interact_pos()) {
-                            if p.y >= rect.top() && p.y < rect.bottom() {
+                            // L'intertitre au-dessus d'une ligne compte avec elle : pas de trou sans repère
+                            let above = if cur { h1 } else if c.is_some_and(|c| i == c + 1) { h2 } else { 0.0 };
+                            if p.y >= rect.top() - above && p.y < rect.bottom() {
                                 drag = Some((from, i));
                                 let y = if i > from { rect.bottom() } else { rect.top() };
                                 if i != from {
@@ -1131,22 +1592,31 @@ impl App {
                         }
                         let alpha = if past { 0.45 } else { 1.0 };
                         let th = Rect::from_min_size(egui::pos2(rect.left() + 6.0, rect.center().y - 15.0), egui::vec2(30.0, 30.0));
-                        match thumbs.thumb(&t.id) {
-                            Some(a) => {
-                                egui::Image::new(&a.tex).corner_radius(4.0).tint(Color32::from_white_alpha((alpha * 255.0) as u8)).paint_at(ui, th);
-                            }
-                            None => {
-                                ui.painter().rect_filled(th, 4.0, SURFACE_2);
-                            }
+                        let art = thumbs.thumb(&t.id);
+                        let a = thumb_alpha(ui.ctx(), &t.id, art.is_some());
+                        if a < 255 {
+                            ui.painter().rect_filled(th, 4.0, SURFACE_2);
+                        }
+                        if let Some(art) = art {
+                            egui::Image::new(&art.tex).corner_radius(4.0).tint(Color32::from_white_alpha((alpha * a as f32) as u8)).paint_at(ui, th);
                         }
                         // Titres suivants : petit voyant de préchargement à droite
-                        let pre = st.index.and_then(|c| (i > c).then(|| st.preload.get(i - c - 1)).flatten()).copied();
-                        let w = rect.right() - th.right() - if pre.is_some() { 30.0 } else { 18.0 };
+                        let pre = c.and_then(|c| (i > c).then(|| st.preload.get(i - c - 1)).flatten()).copied();
+                        // Durée des titres à venir, tant que le panneau n'est pas au plus étroit
+                        let dur = t.duration.filter(|_| c.is_some_and(|c| i > c) && rect.width() >= 240.0);
+                        let w = rect.right() - th.right() - if pre.is_some() { 30.0 } else { 18.0 } - if dur.is_some() { 34.0 } else { 0.0 };
                         if let Some(s) = pre {
                             preload_dot(ui, egui::pos2(rect.right() - 12.0, rect.center().y), 2.5, s);
                         }
+                        if let Some(d) = dur {
+                            let x = rect.right() - if pre.is_some() { 24.0 } else { 10.0 };
+                            ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::RIGHT_CENTER, crate::fmt_time(d), k::regular(11.0), TEXT_WEAK);
+                        }
                         let g1 = k::truncated(ui, &t.title, k::regular(12.5), (if cur { k::accent() } else { TEXT }).gamma_multiply(alpha), w);
                         let g2 = k::truncated(ui, &t.artist, k::regular(11.5), TEXT_WEAK.gamma_multiply(alpha), w);
+                        if g1.elided && drag.is_none() {
+                            resp.clone().on_hover_text(&t.title);
+                        }
                         ui.painter().galley(egui::pos2(th.right() + 10.0, rect.center().y - 15.0), g1, TEXT);
                         ui.painter().galley(egui::pos2(th.right() + 10.0, rect.center().y + 1.0), g2, TEXT);
                         if resp.clicked() {
@@ -1158,6 +1628,15 @@ impl App {
                                 ui.close();
                             }
                         });
+                    }
+                    // Glisser près du haut ou du bas : la file défile toute seule (redessin seulement pendant le geste)
+                    if let (Some(_), Some(p)) = (drag, ui.ctx().pointer_interact_pos()) {
+                        let view = ui.clip_rect();
+                        let dir = if p.y < view.top() + 30.0 { 1.0 } else if p.y > view.bottom() - 30.0 { -1.0 } else { 0.0 };
+                        if dir != 0.0 {
+                            ui.scroll_with_delta(egui::vec2(0.0, dir * 520.0 * ui.input(|i| i.stable_dt).min(0.05)));
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
                 // Lâché : on déplace le titre
@@ -1188,7 +1667,11 @@ impl App {
                 // À droite : la place des commandes, moins nombreuses quand la fenêtre est étroite
                 let win_w = ui.ctx().content_rect().width();
                 let (end_label, end_menu) = (win_w >= 1150.0, win_w < 1020.0);
-                let right_w = if end_menu { 310.0 } else if end_label { 510.0 } else { 430.0 } + if st.sleep.is_some() { 70.0 } else { 0.0 };
+                // Fenêtre étroite : le temps restant du minuteur passe dans l'infobulle de la lune
+                let sleep_txt = st.sleep.map(|left| if left < 0.0 { tr("fin du titre").to_string() } else { format!("{} min", (left / 60.0).ceil() as u32) });
+                let sleep_shown = sleep_txt.is_some() && !end_menu;
+                // (hors fenêtre étroite : 18 px de plus pour les deux filets entre les groupes)
+                let right_w = if end_menu { 310.0 } else if end_label { 528.0 } else { 448.0 } + if sleep_shown { 70.0 } else { 0.0 };
                 let right = Rect::from_min_max(egui::pos2(full.right() - right_w, full.top()), full.max);
                 let center = Rect::from_min_max(egui::pos2(left.right() + 16.0, full.top()), egui::pos2(right.left() - 16.0, full.bottom()));
 
@@ -1210,6 +1693,13 @@ impl App {
                                 ui.add_space(19.0);
                                 ui.add(egui::Label::new(RichText::new(&t.title).font(k::bold(13.0)).color(TEXT)).truncate());
                                 let a = ui.add(egui::Label::new(RichText::new(&t.artist).size(12.0).color(TEXT_WEAK)).truncate().sense(Sense::click()));
+                                // Tempo à la suite de l'artiste, seulement s'il reste de la place (l'artiste passe d'abord)
+                                if let Some(b) = st.bpm.get(&t.id) {
+                                    let g = k::truncated(ui, &format!("  ·  {b:.0} BPM"), k::regular(11.0), TEXT_FAINT, f32::INFINITY);
+                                    if a.rect.width() + g.size().x <= text_w {
+                                        ui.painter().galley(egui::pos2(a.rect.right(), a.rect.center().y - g.size().y / 2.0), g, TEXT_FAINT);
+                                    }
+                                }
                                 if a.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Voir l'artiste")).clicked() {
                                     artist_req = Some(t.artist.clone());
                                 }
@@ -1296,8 +1786,8 @@ impl App {
                         ui.horizontal(|ui| {
                             let pos = self.seek_drag.unwrap_or(st.pos);
                             ui.add_sized([40.0, 14.0], egui::Label::new(RichText::new(crate::fmt_time(pos)).size(11.0).color(TEXT_FAINT)));
-                            let bpm = st.index.and_then(|i| st.queue.get(i)).and_then(|t| st.bpm.get(&t.id));
-                            let width = (ui.available_width() - 48.0 - if bpm.is_some() { 56.0 } else { 0.0 }).max(40.0);
+                            // Temps, barre, temps : symétrique, donc centré sous le bouton lecture
+                            let width = (ui.available_width() - 48.0).max(40.0);
                             let frac = if st.dur > 0.0 { (pos / st.dur) as f32 } else { 0.0 };
                             let (resp, new) = k::slider_bar_themed(ui, frac, width);
                             if resp.dragged() || resp.drag_started() {
@@ -1308,9 +1798,6 @@ impl App {
                                 self.seek_drag = None;
                             }
                             ui.add_sized([40.0, 14.0], egui::Label::new(RichText::new(crate::fmt_time(st.dur)).size(11.0).color(TEXT_FAINT)));
-                            if let Some(b) = bpm {
-                                ui.label(RichText::new(format!("{b:.0} BPM")).size(10.5).color(TEXT_FAINT));
-                            }
                         });
                     });
                 });
@@ -1334,9 +1821,14 @@ impl App {
                                 self.cfg.save();
                             }
                         }
-                        k::paint_icon(ui, Icon::Volume, 15.0, TEXT_WEAK);
-                        ui.add_space(10.0);
-                        let q = k::icon_button(ui, Icon::Queue, 28.0, if self.cfg.show_queue && !self.show_lyrics { TEXT } else { TEXT_WEAK });
+                        k::paint_icon(ui, Icon::Volume, 15.0, TEXT_2);
+                        // Trois groupes séparés par un filet : volume, panneaux, fin de file
+                        if end_menu {
+                            ui.add_space(10.0);
+                        } else {
+                            k::vsep(ui);
+                        }
+                        let q = k::icon_toggle(ui, Icon::Queue, 28.0, self.cfg.show_queue && !self.show_lyrics);
                         if q.on_hover_text(tr("File d'attente")).clicked() {
                             if self.show_lyrics {
                                 self.show_lyrics = false;
@@ -1346,17 +1838,20 @@ impl App {
                             }
                             self.cfg.save();
                         }
-                        let ly = k::icon_button(ui, Icon::Lyrics, 28.0, if self.show_lyrics { TEXT } else { TEXT_WEAK });
+                        let ly = k::icon_toggle(ui, Icon::Lyrics, 28.0, self.show_lyrics);
                         if ly.on_hover_text(tr("Paroles")).clicked() {
                             self.show_lyrics = !self.show_lyrics;
                         }
-                        let mp = k::icon_button(ui, Icon::Mini, 28.0, if self.mini { TEXT } else { TEXT_WEAK });
+                        let mp = k::icon_toggle(ui, Icon::Mini, 28.0, self.mini);
                         if mp.on_hover_text(tr("Mini-lecteur (M)")).clicked() {
                             self.mini = !self.mini;
                         }
                         // Minuteur de mise en veille (temps restant affiché à côté quand il est actif)
-                        let moon = k::icon_button(ui, Icon::Moon, 28.0, if st.sleep.is_some() { k::accent() } else { TEXT_WEAK });
-                        let moon = moon.on_hover_text(tr("Minuteur de mise en veille"));
+                        let moon = k::icon_button(ui, Icon::Moon, 28.0, if st.sleep.is_some() { k::accent() } else { TEXT_2 });
+                        let moon = match &sleep_txt {
+                            Some(t) => moon.on_hover_text(format!("{} : {t}", tr("Minuteur de mise en veille"))),
+                            None => moon.on_hover_text(tr("Minuteur de mise en veille")),
+                        };
                         egui::Popup::menu(&moon).show(|ui| {
                             ui.set_min_width(180.0);
                             ui.label(RichText::new(tr("Arrêter la musique…")).size(11.5).color(TEXT_FAINT));
@@ -1372,11 +1867,14 @@ impl App {
                                 }
                             }
                         });
-                        if let Some(left) = st.sleep {
-                            let txt = if left < 0.0 { tr("fin du titre").to_string() } else { format!("{} min", (left / 60.0).ceil() as u32) };
+                        if let Some(txt) = sleep_txt.as_deref().filter(|_| sleep_shown) {
                             ui.label(RichText::new(txt).size(10.5).color(k::accent()));
                         }
-                        ui.add_space(6.0);
+                        if end_menu {
+                            ui.add_space(6.0);
+                        } else {
+                            k::vsep(ui);
+                        }
                         let modes = [
                             (EndMode::Radio, tr("Fin : radio"), Icon::Radio),
                             (EndMode::Loop, tr("Fin : boucle"), Icon::Repeat),
@@ -1386,7 +1884,7 @@ impl App {
                         let sel = modes.iter().position(|m| m.0 == self.cfg.end_mode).unwrap_or(0);
                         let mut picked = None;
                         if end_menu {
-                            let b = k::icon_button(ui, modes[sel].2, 28.0, TEXT_WEAK).on_hover_text(modes[sel].1);
+                            let b = k::icon_button(ui, modes[sel].2, 28.0, TEXT_2).on_hover_text(modes[sel].1);
                             egui::Popup::menu(&b).show(|ui| {
                                 ui.set_min_width(150.0);
                                 for (i, m) in modes.iter().enumerate() {
@@ -1417,14 +1915,71 @@ impl App {
 
     // ------------------------------------------------------------------ Réglages
 
+    fn offline_settings(&mut self, ui: &mut egui::Ui, lists: Vec<(String, String, usize, usize, u64)>, jump: bool) {
+        if lists.is_empty() {
+            return;
+        }
+        if jump {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        k::section_label(ui, tr("Hors ligne"));
+        ui.add_space(6.0);
+        let mut delete = None;
+        k::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (key, name, have, total, bytes) in &lists {
+                let desc = trf("{} titres sur {} · {} Mo", &[&have.to_string(), &total.to_string(), &(bytes / 1_048_576).to_string()]);
+                k::setting_row(ui, &crate::offline::label(key, name), &desc, |ui| {
+                    let sure = self.offline_delete.as_deref() == Some(key.as_str());
+                    if k::button(ui, if sure { tr("Confirmer ?") } else { tr("Supprimer") }, None, false).clicked() {
+                        if sure {
+                            delete = Some(key.clone());
+                        } else {
+                            self.offline_delete = Some(key.clone());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(key) = delete {
+            self.yt.offline.delete(&key);
+            self.offline_delete = None;
+            forget_offline_status();
+        }
+        ui.add_space(20.0);
+    }
+
     fn settings_view(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            centered_column(ui, 680.0, 36.0, |ui| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        // Mode démo seulement : position imposée pour les captures (YTM_SCROLL=0), egui restaurant la dernière
+        if let Some(y) = self.demo.as_ref().and_then(|_| std::env::var("YTM_SCROLL").ok()).and_then(|v| v.parse().ok()) {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
+            centered_column(ui, 760.0, 36.0, |ui| {
                 ui.label(RichText::new(tr("Réglages")).font(k::bold(24.0)).color(TEXT));
-                ui.add_space(20.0);
+                ui.add_space(12.0);
+                // Sommaire : une pastille par section, qui y fait défiler la page
+                let offline = self.yt.offline.summary();
+                let mut jump: Option<&str> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for name in ["Lecture", "Hors ligne", "Compte YouTube", "Démarrage et fenêtre", "Intégrations", "À propos"] {
+                        if (name != "Hors ligne" || !offline.is_empty()) && k::chip(ui, tr(name)).clicked() {
+                            jump = Some(name);
+                        }
+                    }
+                });
+                ui.add_space(18.0);
+                let section = |ui: &mut egui::Ui, name: &'static str| {
+                    if jump == Some(name) {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    k::section_label(ui, tr(name));
+                };
                 let mut changed = false;
 
-                k::section_label(ui, tr("Lecture"));
+                section(ui, "Lecture");
                 ui.add_space(6.0);
                 k::card(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1435,8 +1990,9 @@ impl App {
                         if resp.dragged() || resp.clicked() {
                             self.cfg.crossfade_secs = (new * 24.0).round() / 2.0;
                             let _ = self.tx.send(Cmd::SetCrossfade(self.cfg.crossfade_secs));
-                            changed = true;
                         }
+                        // Écrit sur le disque au relâchement, pas à chaque cran
+                        changed |= resp.drag_stopped() || resp.clicked();
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
                     k::setting_row(ui, tr("À la fin de la file"), tr("Radio : titres du même style choisis par YouTube."), |ui| {
@@ -1512,14 +2068,21 @@ impl App {
                     k::setting_row(ui, tr("Cache audio"), tr("Garde les titres écoutés sur ton disque : ils se relancent sans attente, même après un redémarrage. Les plus anciens partent en premier."), |ui| {
                         let sizes = [0u32, 200, 500, 1000];
                         let cur = sizes.iter().position(|&s| s == self.cfg.cache_mb).unwrap_or(0);
-                        if let Some(i) = k::segmented(ui, &[(tr("Non"), None), ("200 Mo", None), ("500 Mo", None), ("1 Go", None)], cur) {
+                        if let Some(i) = k::segmented(ui, &[(tr("Non"), None), (tr("200 Mo"), None), (tr("500 Mo"), None), (tr("1 Go"), None)], cur) {
                             self.cfg.cache_mb = sizes[i];
                             let _ = self.tx.send(Cmd::SetCacheSize(self.cfg.cache_mb));
                             changed = true;
                         }
-                        if self.cfg.cache_mb > 0 && k::button(ui, tr("Vider"), None, false).clicked() {
-                            let _ = self.tx.send(Cmd::ClearCache);
-                            self.error = tr("Cache audio vidé.").into();
+                        // Deux clics, comme la suppression d'un téléchargement
+                        let sure = self.offline_delete.as_deref() == Some(CONFIRM_CACHE);
+                        if self.cfg.cache_mb > 0 && k::button(ui, if sure { tr("Confirmer ?") } else { tr("Vider") }, None, false).clicked() {
+                            if sure {
+                                let _ = self.tx.send(Cmd::ClearCache);
+                                self.error = tr("Cache audio vidé.").into();
+                                self.offline_delete = None;
+                            } else {
+                                self.offline_delete = Some(CONFIRM_CACHE.into());
+                            }
                         }
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
@@ -1529,20 +2092,23 @@ impl App {
                 });
 
                 ui.add_space(22.0);
-                k::section_label(ui, tr("Compte YouTube"));
+                self.offline_settings(ui, offline, jump == Some("Hors ligne"));
+
+                section(ui, "Compte YouTube");
                 ui.add_space(6.0);
                 k::card(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let connected = self.yt.has_cookies();
+                    let connected = self.connected();
                     let desc = if connected { tr("Bibliothèque, likes, playlists et audio Premium actifs.") } else { tr("Sans compte : recherche et écoute uniquement.") };
                     k::setting_row(ui, if connected { tr("Connecté") } else { tr("Non connecté") }, desc, |ui| {
                         let label = if self.login_running { tr("Connexion…") } else if connected { tr("Reconnecter") } else { tr("Se connecter avec Google") };
                         // De droite à gauche : « Reconnecter » au bord, « Se déconnecter » à côté
-                        if k::button(ui, label, None, !connected).clicked() {
+                        if k::button_if(ui, !self.login_running, label, None, !connected).clicked() {
                             self.start_login();
                         }
                         if connected && !self.login_running && k::button(ui, tr("Se déconnecter"), None, false).clicked() {
                             self.logout();
+                            UI.with(|u| u.borrow_mut().cookies = None);
                         }
                     });
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
@@ -1554,7 +2120,7 @@ impl App {
                 });
 
                 ui.add_space(22.0);
-                k::section_label(ui, tr("Démarrage et fenêtre"));
+                section(ui, "Démarrage et fenêtre");
                 ui.add_space(6.0);
                 k::card(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1617,7 +2183,7 @@ impl App {
                 });
 
                 ui.add_space(22.0);
-                k::section_label(ui, tr("Intégrations"));
+                section(ui, "Intégrations");
                 ui.add_space(6.0);
                 k::card(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1637,7 +2203,7 @@ impl App {
                 });
 
                 ui.add_space(22.0);
-                k::section_label(ui, tr("À propos"));
+                section(ui, "À propos");
                 ui.add_space(6.0);
                 k::card(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1651,7 +2217,7 @@ impl App {
                     k::hline(ui, ui.cursor().top(), ui.min_rect().left(), ui.min_rect().right());
                     k::setting_row(ui, tr("Mises à jour"), tr("EncoreTube vérifie chaque jour s'il existe une nouvelle version."), |ui| {
                         if self.update.is_some() {
-                            if k::button(ui, if self.updating { tr("Installation…") } else { tr("Mettre à jour") }, Some(Icon::Download), true).clicked() {
+                            if k::button_if(ui, !self.updating, if self.updating { tr("Installation…") } else { tr("Mettre à jour") }, Some(Icon::Download), true).clicked() {
                                 self.install_update();
                             }
                         } else if k::button(ui, tr("Rechercher"), None, false).clicked() {
@@ -1774,6 +2340,7 @@ impl App {
                 icon: Icon::Search,
                 title: trf("Rechercher « {} »", &[q.trim()]),
                 hint: "YouTube Music".into(),
+                hl: None,
                 action: PalAction::Search(q.trim().to_string()),
             });
         }
@@ -1787,31 +2354,27 @@ impl App {
             (Icon::Home, tr("Accueil"), "", PalAction::Home),
             (Icon::Queue, if self.cfg.show_queue { tr("Masquer la file d'attente") } else { tr("Afficher la file d'attente") }, "", PalAction::ToggleQueue),
             (Icon::Download, tr("Importer mes playlists"), "", PalAction::Import),
-            (Icon::User, if self.yt.has_cookies() { tr("Reconnecter le compte") } else { tr("Se connecter avec Google") }, "", PalAction::Login),
+            (Icon::User, if self.connected() { tr("Reconnecter le compte") } else { tr("Se connecter avec Google") }, "", PalAction::Login),
             (Icon::Gear, tr("Réglages"), "", PalAction::Settings),
             (Icon::Download, tr("Mettre à jour yt-dlp"), "", PalAction::UpdateYtdlp),
         ];
         for (icon, title, hint, action) in actions {
             if matches(title) {
-                items.push(PalItem { section: tr("Actions"), icon, title: title.into(), hint: hint.into(), action });
+                items.push(PalItem { section: tr("Actions"), icon, title: title.into(), hint: hint.into(), hl: k::find_ci(title, q.trim()), action });
             }
         }
         for p in &self.cfg.playlists {
             if matches(&p.name) {
-                items.push(PalItem { section: tr("Playlists"), icon: Icon::List, title: p.name.clone(), hint: tr("Playlist").into(), action: PalAction::Playlist(p.clone()) });
+                // À droite : le nombre de titres quand la playlist a déjà été chargée, sinon rien
+                let hint = p.count.map(|n| tracks_label(n as usize)).unwrap_or_default();
+                items.push(PalItem { section: tr("Playlists"), icon: Icon::List, title: p.name.clone(), hint, hl: k::find_ci(&p.name, q.trim()), action: PalAction::Playlist(p.clone()) });
             }
         }
         if !ql.is_empty() {
-            let tracks = self.tracks_of_results();
-            let mut n = 0;
-            for (i, t) in tracks.iter().enumerate() {
-                if n >= 8 {
-                    break;
-                }
-                if matches(&t.title) || matches(&t.artist) {
-                    items.push(PalItem { section: tr("Titres"), icon: Icon::Play, title: t.title.clone(), hint: t.artist.clone(), action: PalAction::PlayTrack(tracks.clone(), i) });
-                    n += 1;
-                }
+            // 8 premiers titres trouvés dans la liste affichée ; la liste n'est clonée qu'à l'exécution
+            let found = self.results.iter().enumerate().filter_map(|(i, it)| if let Item::Track(t) = it { Some((i, t)) } else { None });
+            for (i, t) in found.filter(|(_, t)| matches(&t.title) || matches(&t.artist)).take(8) {
+                items.push(PalItem { section: tr("Titres"), icon: Icon::Play, title: t.title.clone(), hint: t.artist.clone(), hl: k::find_ci(&t.title, q.trim()), action: PalAction::PlayTrack(i) });
             }
         }
         items
@@ -1844,9 +2407,7 @@ impl App {
                 self.update_ytdlp();
             }
             PalAction::Playlist(p) => self.open_playlist(ctx, &p.name, &p.url),
-            PalAction::PlayTrack(tracks, i) => {
-                let _ = self.tx.send(Cmd::PlayList(tracks, i));
-            }
+            PalAction::PlayTrack(ri) => self.play_result(ri),
         }
     }
 
@@ -1944,7 +2505,7 @@ impl App {
                                     }
                                     let p = ui.painter();
                                     k::paint_icon_at(p, Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(13.0, 13.0)), it.icon, if sel { TEXT } else { TEXT_WEAK });
-                                    let g = k::truncated(ui, &it.title, k::regular(13.5), TEXT, rect.width() - 220.0);
+                                    let g = k::truncated_hl(ui, &it.title, it.hl, 13.5, TEXT, rect.width() - 220.0);
                                     p.galley(egui::pos2(rect.left() + 40.0, rect.center().y - g.size().y / 2.0), g, TEXT);
                                     if !it.hint.is_empty() {
                                         let gh = k::truncated(ui, &it.hint, k::regular(12.0), TEXT_FAINT, 160.0);
@@ -2037,7 +2598,7 @@ impl App {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     let label = if self.login_running { tr("Connexion en cours…") } else { tr("Se connecter avec Google") };
-                    if k::button(ui, label, Some(Icon::User), true).clicked() {
+                    if k::button_if(ui, !self.login_running, label, Some(Icon::User), true).clicked() {
                         self.start_login();
                     }
                     if self.login_running {
@@ -2102,6 +2663,10 @@ impl App {
     /// Raccourcis clavier (hors saisie de texte)
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::Key;
+        // Fenêtre modale ouverte (bienvenue, nouvelle playlist) : elle seule reçoit le clavier (Échap et Entrée y sont gérés)
+        if ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
         let (palette, find, space, next, prev, up, down) = ctx.input(|i| {
             let c = i.modifiers.command;
             (
@@ -2203,39 +2768,70 @@ fn step(ui: &mut egui::Ui, n: &str, text: &str) {
     });
 }
 
-fn quick_card(ui: &mut egui::Ui, w: f32, icon: Icon, title: &str, sub: &str, color: Color32) -> egui::Response {
-    let color = if k::theme().colorful { color } else { k::accent() };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 64.0), Sense::click());
-    let p = ui.painter();
-    p.rect(rect, 10.0, if resp.hovered() { HOVER } else { k::panel_fill() }, Stroke::new(1.0, if resp.hovered() { k::BORDER_STRONG } else { BORDER }), egui::StrokeKind::Inside);
-    horizontal_gradient(p, rect, color.gamma_multiply(if resp.hovered() { 0.20 } else { 0.12 }), Color32::TRANSPARENT, 10);
-    let ic = Rect::from_min_size(egui::pos2(rect.left() + 14.0, rect.center().y - 16.0), egui::vec2(32.0, 32.0));
-    p.rect(ic, 8.0, color.gamma_multiply(0.18), Stroke::new(1.0, color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
-    k::paint_icon_at(p, ic.shrink(9.0), icon, color);
-    p.text(egui::pos2(ic.right() + 12.0, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, title, k::bold(13.0), TEXT);
-    let g = k::truncated(ui, sub, k::regular(12.0), TEXT_WEAK, rect.right() - ic.right() - 18.0);
-    ui.painter().galley(egui::pos2(ic.right() + 12.0, rect.center().y + 2.0), g, TEXT_WEAK);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Tuile de playlist : carré dégradé à sa couleur + nom
-fn playlist_tile(ui: &mut egui::Ui, w: f32, name: &str) -> egui::Response {
-    let c = if k::theme().colorful { k::pl_color(name) } else { k::accent() };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 56.0), Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    p.rect(rect, 10.0, if hovered { HOVER } else { k::panel_fill() }, Stroke::new(1.0, if hovered { k::BORDER_STRONG } else { BORDER }), egui::StrokeKind::Inside);
-    let sq = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(40.0, 40.0));
-    k::gradient_pill(p, sq, c, k::hue_shift(c, 40.0));
-    k::paint_icon_at(p, sq.shrink(12.0), Icon::List, Color32::from_white_alpha(230));
-    let g = k::truncated(ui, name, k::bold(13.0), TEXT, rect.right() - sq.right() - 44.0);
-    ui.painter().galley(egui::pos2(sq.right() + 12.0, rect.center().y - 8.0), g, TEXT);
-    if hovered {
-        let c2 = Rect::from_center_size(egui::pos2(rect.right() - 20.0, rect.center().y), egui::vec2(26.0, 26.0));
-        ui.painter().circle_filled(c2.center(), 13.0, TEXT);
-        k::paint_icon_at(ui.painter(), c2.shrink(8.5).translate(egui::vec2(1.0, 0.0)), Icon::Play, Color32::from_rgb(10, 10, 12));
+impl App {
+    /// Pochettes d'une liste : mosaïque 2×2 s'il y en a 4, sinon une seule en plein cadre.
+    /// Fond uni pendant le chargement, note de musique tant qu'aucune n'est arrivée.
+    fn mosaic(&mut self, ui: &egui::Ui, r: Rect, ids: &[String], radius: u8) {
+        ui.painter().rect_filled(r, radius, SURFACE_2);
+        let c = r.center();
+        let cells: [(Rect, CornerRadius); 4] = [
+            (Rect::from_min_max(r.min, c), CornerRadius { nw: radius, ne: 0, sw: 0, se: 0 }),
+            (Rect::from_min_max(egui::pos2(c.x, r.top()), egui::pos2(r.right(), c.y)), CornerRadius { nw: 0, ne: radius, sw: 0, se: 0 }),
+            (Rect::from_min_max(egui::pos2(r.left(), c.y), egui::pos2(c.x, r.bottom())), CornerRadius { nw: 0, ne: 0, sw: radius, se: 0 }),
+            (Rect::from_min_max(c, r.max), CornerRadius { nw: 0, ne: 0, sw: 0, se: radius }),
+        ];
+        let single = [(r, CornerRadius::same(radius))];
+        let cells = if ids.len() >= 4 { &cells[..] } else { &single[..] };
+        let mut any = false;
+        for (id, (cell, cr)) in ids.iter().zip(cells) {
+            let art = self.thumbs.thumb(id);
+            let a = thumb_alpha(ui.ctx(), id, art.is_some());
+            if let Some(art) = art {
+                any = true;
+                egui::Image::new(&art.tex).corner_radius(*cr).tint(Color32::from_white_alpha(a)).paint_at(ui, *cell);
+            }
+        }
+        if !any {
+            k::paint_icon_at(ui.painter(), r.shrink(r.width() * 0.32), Icon::Note, TEXT_FAINT);
+        }
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+
+    /// Tuile de la playlist enregistrée n° `i` : ses pochettes (ou un rond à sa couleur tant qu'elle n'a
+    /// jamais été chargée), son nom et son nombre de titres
+    fn playlist_tile(&mut self, ui: &mut egui::Ui, w: f32, i: usize) -> egui::Response {
+        let Some(pl) = self.cfg.playlists.get(i).cloned() else { return ui.allocate_response(egui::Vec2::ZERO, Sense::hover()) };
+        let name = pl.name.as_str();
+        let c = if k::theme().colorful { k::pl_color(name) } else { k::accent() };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 56.0), Sense::click());
+        let hovered = resp.hovered();
+        ui.painter().rect(rect, 10.0, if hovered { HOVER } else { k::panel_fill() }, Stroke::new(1.0, if hovered { k::BORDER_STRONG } else { BORDER }), egui::StrokeKind::Inside);
+        let sq = Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(40.0, 40.0));
+        if pl.covers.is_empty() {
+            k::gradient_pill(ui.painter(), sq, c, k::hue_shift(c, 40.0));
+            k::paint_icon_at(ui.painter(), sq.shrink(12.0), Icon::List, Color32::from_white_alpha(230));
+        } else if ui.is_rect_visible(rect) {
+            self.mosaic(ui, sq, &pl.covers, 6);
+        }
+        let text_w = rect.right() - sq.right() - 44.0;
+        let g = k::truncated(ui, name, k::bold(13.0), TEXT, text_w);
+        let resp = if g.elided { resp.on_hover_text(name) } else { resp };
+        match pl.count {
+            Some(n) => {
+                ui.painter().galley(egui::pos2(sq.right() + 12.0, rect.center().y - 16.0), g, TEXT);
+                let sub = k::truncated(ui, &tracks_label(n as usize), k::regular(11.5), TEXT_WEAK, text_w);
+                ui.painter().galley(egui::pos2(sq.right() + 12.0, rect.center().y + 2.0), sub, TEXT_WEAK);
+            }
+            None => {
+                ui.painter().galley(egui::pos2(sq.right() + 12.0, rect.center().y - 8.0), g, TEXT);
+            }
+        }
+        if hovered {
+            let c2 = Rect::from_center_size(egui::pos2(rect.right() - 20.0, rect.center().y), egui::vec2(26.0, 26.0));
+            ui.painter().circle_filled(c2.center(), 13.0, TEXT);
+            k::paint_icon_at(ui.painter(), c2.shrink(8.5).translate(egui::vec2(1.0, 0.0)), Icon::Play, Color32::from_rgb(10, 10, 12));
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
 }
 
 /// Point de préchargement : vert = prêt, accent pulsé = téléchargement, cercle = en attente
@@ -2255,6 +2851,23 @@ fn preload_dot(ui: &egui::Ui, at: egui::Pos2, r: f32, state: u8) {
             p.circle_stroke(at, r - 0.3, Stroke::new(1.0, TEXT_FAINT));
         }
     }
+}
+
+fn forget_offline_status() {
+    UI.with(|u| u.borrow_mut().offline = None);
+}
+
+/// Fondu vers le fond sur le bord droit d'une rangée qui continue hors de la vue
+fn fade_right(p: &egui::Painter, rect: Rect) {
+    let end = Color32::from_rgba_unmultiplied(BG.r(), BG.g(), BG.b(), 215);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(rect.right_top(), end);
+    mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.colored_vertex(rect.right_bottom(), end);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    p.add(mesh);
 }
 
 /// Dégradé horizontal arrondi (de `left` vers `right`)
@@ -2323,4 +2936,90 @@ fn centered_column(ui: &mut egui::Ui, max_w: f32, top: f32, add: impl FnOnce(&mu
         });
     });
     ui.add_space(28.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str, title: &str) -> Item {
+        Item::Track(Track { id: id.into(), title: title.into(), artist: "Artiste".into(), duration: None })
+    }
+
+    #[test]
+    fn list_cache_filters_and_detects_changes() {
+        let pl = Item::Playlist { title: "Mix".into(), url: "u".into(), subtitle: String::new(), thumb: None };
+        let a = vec![track("1", "Alpha"), pl, track("2", "Beta")];
+        let c = ListCache::build(&a, " be ");
+        assert_eq!((c.visible.clone(), c.track_idx.clone(), c.n_tracks, c.shown_tracks), (vec![2], vec![0, 1, 1], 2, 1));
+        assert!(c.fresh(&a, " be "));
+        assert!(!c.fresh(&a, ""), "filtre changé");
+        let b = vec![track("1", "Alpha"), track("3", "Gamma"), track("2", "Beta")];
+        assert!(!c.fresh(&b, " be "), "autre liste");
+        assert!(!c.fresh(&a[..2], " be "), "liste raccourcie");
+    }
+
+    fn timed(id: &str, secs: Option<f64>) -> Track {
+        Track { id: id.into(), title: id.into(), artist: "x".into(), duration: secs }
+    }
+
+    #[test]
+    fn totaux_et_pluriels() {
+        assert_eq!(tracks_label(1), "1 titre");
+        assert_eq!(tracks_label(2), "2 titres");
+        assert_eq!(total_label(1973.0, 0, 10).as_deref(), Some("33 min"));
+        assert_eq!(total_label(7500.0, 0, 30).as_deref(), Some("2 h 05"));
+        assert_eq!(total_label(20.0, 0, 1).as_deref(), Some("1 min"));
+        // Quelques durées inconnues : total partiel ; plus du quart, ou aucune durée : rien
+        assert_eq!(total_label(600.0, 1, 4).as_deref(), Some("plus de 10 min"));
+        assert_eq!(total_label(600.0, 2, 4), None);
+        assert_eq!(total_label(0.0, 0, 3), None);
+    }
+
+    #[test]
+    fn en_tete_de_liste() {
+        let list: Vec<Item> = ["a", "b", "a", "c", "d", "e"].iter().map(|id| Item::Track(timed(id, Some(120.0)))).collect();
+        let c = ListCache::build(&list, "");
+        assert_eq!(c.mosaic, ["a", "b", "c", "d"], "4 premières pochettes différentes");
+        assert_eq!(c.info(true), "6 titres · 12 min");
+        // Filtre actif : le compteur et la durée sont ceux des titres affichés
+        let c = ListCache::build(&list, "a");
+        assert_eq!(c.info(true), "2 sur 6 titres · 4 min");
+        assert_eq!(c.info(false), "2 sur 6 titres");
+        // Moins de 4 pochettes différentes : une seule
+        assert_eq!(ListCache::build(&list[..3], "").mosaic, ["a"]);
+    }
+
+    #[test]
+    fn reste_de_la_file() {
+        let q = [timed("a", Some(100.0)), timed("b", Some(200.0)), timed("c", None), timed("d", Some(60.0))];
+        // Titre en cours au milieu : les titres passés et le titre en cours ne comptent pas
+        assert_eq!(sum_rest(&q, 1), (60.0, 1));
+        assert_eq!(sum_rest(&q, 0), (260.0, 1));
+        assert_eq!(sum_rest(&q, 3), (0.0, 0));
+        assert_eq!(sum_rest(&q, 9), (0.0, 0));
+    }
+
+    #[test]
+    fn lettres_trouvees() {
+        assert_eq!(k::find_ci("Musique 2026", "mus"), Some((0, 3)));
+        assert_eq!(k::find_ci("Daily Music", "MUS"), Some((6, 9)));
+        // Accents : octets de l'original, jamais au milieu d'un caractère
+        assert_eq!(k::find_ci("Écoutés récemment", "éc"), Some((0, 3)));
+        assert_eq!(k::find_ci("Été", "é"), Some((0, 2)));
+        assert_eq!(k::find_ci("Ete", "é"), None);
+        // « İ » (2 octets) devient « i̇ » (3 octets) en minuscules : la plage reste celle de l'original
+        let (a, b) = k::find_ci("İstanbul", "i̇st").unwrap();
+        assert_eq!(&"İstanbul"[a..b], "İst");
+        assert_eq!(k::find_ci("abc", ""), None);
+        assert_eq!(k::find_ci("abc", "abcd"), None);
+    }
+
+    #[test]
+    fn toast_kinds() {
+        assert!(toast_kind("Compte déconnecté.") == ToastKind::Info);
+        assert!(toast_kind("Compte connecté. Bonne écoute !") == ToastKind::Success);
+        assert!(toast_kind("Impossible d'ouvrir la fenêtre de connexion.") == ToastKind::Warn);
+        assert!(toast_kind("Cache audio vidé.") == ToastKind::Info);
+    }
 }

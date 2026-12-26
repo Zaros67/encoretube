@@ -12,6 +12,8 @@ const ASSET: &str = "EncoreTube-windows-x64.zip";
 pub struct UpdateInfo {
     pub version: String,
     pub url: String,
+    /// Empreinte SHA-256 de l'archive annoncée par GitHub, si elle y est
+    pub digest: Option<String>,
 }
 
 /// Compare deux versions « 1.2.3 » (le « v » initial est ignoré)
@@ -23,7 +25,7 @@ fn newer(remote: &str, local: &str) -> bool {
 /// Renvoie la nouvelle version si elle existe (None si à jour ou dépôt pas encore publié)
 pub fn check(current: &str) -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = match ureq::get(&url).header("User-Agent", "encoretube").header("Accept", "application/vnd.github+json").call() {
+    let mut resp = match crate::tools::http_api().get(&url).header("User-Agent", "encoretube").header("Accept", "application/vnd.github+json").call() {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(404)) => return Ok(None), // pas encore de version publiée
         Err(e) => return Err(e.to_string()),
@@ -36,16 +38,18 @@ pub fn check(current: &str) -> Result<Option<UpdateInfo>, String> {
     let asset = v["assets"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET)))
-        .and_then(|x| x["browser_download_url"].as_str())
         .ok_or("archive de la version introuvable")?;
-    Ok(Some(UpdateInfo { version: tag.trim_start_matches('v').to_string(), url: asset.to_string() }))
+    let url = asset["browser_download_url"].as_str().ok_or("archive de la version introuvable")?;
+    let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).and_then(|d| crate::tools::find_digest(d, None));
+    Ok(Some(UpdateInfo { version: tag.trim_start_matches('v').to_string(), url: url.to_string(), digest }))
 }
 
 /// Télécharge la nouvelle version et remplace l'exe. L'appel suivant à `relaunch` redémarre l'appli.
 pub fn install(info: &UpdateInfo) -> Result<(), String> {
-    let mut resp = ureq::get(&info.url).header("User-Agent", "encoretube").call().map_err(|e| e.to_string())?;
+    let mut resp = crate::tools::http_download().get(&info.url).header("User-Agent", "encoretube").call().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     resp.body_mut().with_config().limit(200 * 1024 * 1024).reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    crate::tools::verify(&format!("EncoreTube {}", info.version), &bytes, info.digest.clone())?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let name = (0..zip.len())
         .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
@@ -61,7 +65,7 @@ pub fn install(info: &UpdateInfo) -> Result<(), String> {
     let dir = exe.parent().ok_or("dossier de l'appli introuvable")?;
     let new = dir.join("encoretube.new.exe");
     let old = dir.join("encoretube.old.exe");
-    std::fs::write(&new, exe_bytes).map_err(|e| e.to_string())?;
+    crate::tools::write_synced(&new, &exe_bytes).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&old);
     // Windows permet de renommer un exe en cours d'exécution (pas de l'écraser)
     std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;

@@ -106,8 +106,9 @@ pub fn wait(id: u32, limit: Duration) -> Option<i32> {
 }
 
 /// Renouvelle cookies.txt en silence (bloquant : jamais depuis l'interface). true si une
-/// session neuve est en place depuis `since`, le début de la requête refusée.
-pub fn refresh(since: Instant) -> bool {
+/// session neuve est en place depuis `since`, le début de la requête refusée. `reason` :
+/// ce qui le demande, pour le journal seulement.
+pub fn refresh(since: Instant, reason: &str) -> bool {
     if std::env::var("YTM_DEMO").is_ok() {
         return false;
     }
@@ -116,6 +117,7 @@ pub fn refresh(since: Instant) -> bool {
         return r;
     }
     let Ok(id) = spawn(true) else { return false };
+    crate::config::log(&format!("Renouvellement silencieux lancé : {reason}"));
     let code = wait(id, SILENT_LIMIT + Duration::from_secs(15)).unwrap_or(FAILED);
     *last = Some((Instant::now(), code));
     code == OK
@@ -151,29 +153,35 @@ pub fn erase_session() {
     let mut slot = CHILD.lock().unwrap();
     kill(&mut slot);
     let dir = crate::config::base_dir();
-    let _ = std::fs::remove_file(dir.join("cookies.txt"));
+    crate::cookies::erase(&dir.join("cookies.txt"));
     let _ = std::fs::remove_file(dir.join("cookies.check.txt"));
     let _ = std::fs::remove_dir_all(dir.join("cookies-ytdlp"));
     if let Err(e) = std::fs::write(dir.join(WIPE_MARKER), "") {
         crate::config::log(&format!("Déconnexion : marqueur d'effacement impossible à écrire : {e}"));
         let _ = std::fs::remove_dir_all(dir.join("webview"));
     }
-    if !wipe_webview() {
-        // WebView2 met un instant à lâcher ses fichiers après l'arrêt du silencieux
-        std::thread::spawn(move || {
-            for _ in 0..20 {
+    drop(slot);
+    // Effacement hors du fil de l'interface (le dossier peut être gros). Toujours sous le
+    // verrou de CHILD et jamais avec une connexion en cours : une reconnexion lancée entre-temps
+    // efface elle-même ce qui reste (marqueur), puis crée son dossier neuf, que rien ne touche.
+    // shortcut: « Se connecter » cliqué pendant l'effacement attend sa fin (verrou) ; passer à
+    // un renommage du dossier si cette attente se voit
+    std::thread::spawn(move || {
+        for i in 0..=20 {
+            if i > 0 {
+                // WebView2 met un instant à lâcher ses fichiers après l'arrêt du silencieux
                 std::thread::sleep(Duration::from_millis(250));
-                let slot = CHILD.lock().unwrap();
-                if slot.is_some() {
-                    return; // nouvelle connexion : c'est elle qui finit d'effacer
-                }
-                if wipe_webview() {
-                    return;
-                }
             }
-            crate::config::log("Déconnexion : dossier webview pas entièrement effacé, à finir à la prochaine connexion");
-        });
-    }
+            let slot = CHILD.lock().unwrap();
+            if slot.is_some() {
+                return; // nouvelle connexion : c'est elle qui finit d'effacer
+            }
+            if wipe_webview() {
+                return;
+            }
+        }
+        crate::config::log("Déconnexion : dossier webview pas entièrement effacé, à finir à la prochaine connexion");
+    });
 }
 
 // --- Côté processus de connexion --------------------------------------------
@@ -351,10 +359,11 @@ impl ApplicationHandler for LoginApp {
                         // Déconnexion ou session de l'extension arrivée entre-temps
                         self.error = Some("cookies.txt a changé entre-temps".into());
                         el.exit();
-                    } else if let Err(e) = std::fs::rename(dir.join("cookies.check.txt"), dir.join("cookies.txt")) {
-                        self.error = Some(format!("cookies.txt impossible à écrire : {e}"));
+                    } else if !std::fs::read_to_string(dir.join("cookies.check.txt")).is_ok_and(|t| crate::cookies::write(&dir.join("cookies.txt"), &t)) {
+                        self.error = Some("cookies.txt impossible à écrire".into());
                         self.next_verify = Instant::now() + Duration::from_secs(5);
                     } else {
+                        let _ = std::fs::remove_file(dir.join("cookies.check.txt"));
                         self.success = true;
                         if self.silent {
                             el.exit();

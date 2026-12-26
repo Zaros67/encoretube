@@ -44,6 +44,7 @@ Presque tous les clients YouTube Music pour PC embarquent un navigateur complet 
 - **Aléatoire intelligent** : en aléatoire, les titres au tempo proche s'enchaînent de préférence
 - **Fondu enchaîné** réglable, **fondu intelligent** qui coupe les silences de début et de fin, **volume égalisé** d'un titre à l'autre
 - **Lecture immédiate** : un titre démarre pendant son téléchargement, et les **3 suivants sont préchargés** pour des skips instantanés
+- **Écoute hors ligne** : une playlist ou tes titres likés gardés sur le PC, à écouter dans l'appli sans connexion
 - **Cache audio** optionnel (200 Mo à 1 Go) : tes titres préférés se relancent sans téléchargement
 - Fin de file au choix : **radio**, **boucle**, **arrêt** ou **répéter le titre**
 - **Radio** à partir de n'importe quel titre, **minuteur de mise en veille** (15 min, 30 min, 1 h ou fin du titre, avec un fondu de sortie)
@@ -148,6 +149,7 @@ L'appli sollicite YouTube au rythme d'une écoute normale : un téléchargement 
 | `state.json`, `history.json` | File, position, historique |
 | `blocked.json` | Versions de remplacement des titres bloqués |
 | `cache\` | Audio (temporaire, ou cache persistant si activé) |
+| `offline\` | Titres gardés pour l'écoute hors ligne |
 | `tools\` | yt-dlp et Deno |
 | `extension-chrome\` | Extension « EncoreTube Connect » |
 | `encoretube.log` | Journal |
@@ -183,7 +185,7 @@ Publier une version : pousser un tag `vX.Y.Z`. GitHub Actions compile l'exe et a
 
 ## Avertissement
 
-EncoreTube est un projet personnel **non officiel**, sans lien avec YouTube ni Google. Il s'appuie sur yt-dlp et sur l'API interne de YouTube Music, qui peuvent changer à tout moment. Les fichiers audio ne servent qu'à la lecture (cache) : pas de téléchargement ni d'export. Utilise-le dans le respect des conditions d'utilisation de YouTube.
+EncoreTube est un projet personnel **non officiel**, sans lien avec YouTube ni Google. Il s'appuie sur yt-dlp et sur l'API interne de YouTube Music, qui peuvent changer à tout moment. Les fichiers audio (cache et écoute hors ligne) ne servent qu'à la lecture dans l'appli : pas d'export. Utilise-le dans le respect des conditions d'utilisation de YouTube.
 
 ## Licence
 
@@ -199,7 +201,7 @@ EncoreTube est un projet personnel **non officiel**, sans lien avec YouTube ni G
 
 - **Automix**: beat-matched transitions (tempo and beats aligned, length in whole bars), with *Fade*, *Blend* (bass swap) or *Rise* styles, and **smart shuffle** that favours close tempos
 - **Real crossfade** (0–12 s), smart crossfade that trims silences, **loudness leveling**
-- **Instant playback** while downloading, **3 songs preloaded** for instant skips, optional **audio cache**
+- **Instant playback** while downloading, **3 songs preloaded** for instant skips, optional **audio cache**, **offline playlists**
 - Built-in Google sign-in: **liked songs, playlists, Premium 256 kbps AAC**, likes, add to / create playlists
 - Tabbed search, **artist pages**, **lyrics**, history, list filter, drag-and-drop queue
 - **Radio** from any song, **sleep timer**

@@ -73,25 +73,65 @@ pub fn apply(text: &str, updates: &[Update]) -> Option<String> {
     changed.then_some(out)
 }
 
-/// Met à jour cookies.txt avec les cookies renouvelés (écriture atomique)
-pub fn merge(path: &Path, updates: &[Update]) {
+/// Seule écriture de cookies.txt : fichier temporaire, sync, renommage, une à la fois
+/// dans le processus. false si l'écriture a échoué (l'ancien fichier reste en place).
+pub fn write(path: &Path, text: &str) -> bool {
+    let _g = LOCK.lock();
+    crate::config::write_atomic(path, text)
+}
+
+/// Déconnexion : efface cookies.txt. Sous le verrou : une mise à jour partie avant ne trouve
+/// plus le fichier ensuite, et ne le recrée donc pas.
+pub fn erase(path: &Path) {
+    let _g = LOCK.lock();
+    let _ = std::fs::remove_file(path);
+}
+
+/// Cookies qui identifient la session Google : s'ils diffèrent, c'est une autre connexion
+/// (peut-être un autre compte)
+const IDENTITY: [&str; 6] = ["SID", "__Secure-1PSID", "__Secure-3PSID", "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"];
+
+/// Les deux fichiers portent-ils la même session Google ?
+pub fn same_session(a: &str, b: &str) -> bool {
+    let (a, b) = (values(a), values(b));
+    IDENTITY.iter().all(|n| a.get(*n) == b.get(*n))
+}
+
+/// Met à jour cookies.txt avec les cookies renouvelés par une réponse de l'API. `seen` :
+/// le fichier lu au début de la requête.
+pub fn merge(path: &Path, updates: &[Update], seen: &str) {
     if updates.is_empty() {
         return;
     }
     let _g = LOCK.lock();
     let Ok(text) = std::fs::read_to_string(path) else { return };
-    let Some(new) = apply(&text, updates) else { return };
-    let tmp = path.with_extension("txt.tmp");
-    if std::fs::write(&tmp, new).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if let Some(new) = apply(&text, &still_valid(&text, seen, updates)) {
+        crate::config::write_atomic(path, &new);
     }
+}
+
+/// Mises à jour d'une réponse encore bonnes pour le fichier actuel. Cookie par cookie : on
+/// ne pose que ceux dont la valeur est restée celle du début de la requête (`seen`), pour
+/// ne pas écraser un renouvellement plus récent sans perdre les autres. Session remplacée
+/// entre-temps (reconnexion, autre compte) : rien, on ne mélange pas deux sessions.
+fn still_valid(text: &str, seen: &str, updates: &[Update]) -> Vec<Update> {
+    if !same_session(text, seen) {
+        return Vec::new();
+    }
+    let (now, before) = (values(text), values(seen));
+    updates.iter().filter(|(n, _, _)| now.get(n) == before.get(n)).cloned().collect()
 }
 
 /// Reprend dans cookies.txt les cookies que yt-dlp a renouvelés dans sa copie (`before` :
 /// la copie avant l'appel)
 pub fn merge_from_copy(path: &Path, copy: &Path, before: &str) {
-    let (Ok(master), Ok(copy)) = (std::fs::read_to_string(path), std::fs::read_to_string(copy)) else { return };
-    merge(path, &renewed(&master, before, &copy));
+    let Ok(copy) = std::fs::read_to_string(copy) else { return };
+    // Lecture et écriture sous le même verrou : rien ne change cookies.txt entre les deux
+    let _g = LOCK.lock();
+    let Ok(master) = std::fs::read_to_string(path) else { return };
+    if let Some(new) = apply(&master, &renewed(&master, before, &copy)) {
+        crate::config::write_atomic(path, &new);
+    }
 }
 
 /// Cookies changés par yt-dlp, sauf ceux que cookies.txt a renouvelés entre-temps : la
@@ -162,6 +202,45 @@ mod tests {
         let master = FILE.replace("ts1", "neuf");
         assert!(renewed(&master, FILE, FILE).is_empty());
         assert!(renewed(&master, FILE, &copy).is_empty());
+    }
+
+    #[test]
+    fn fusion_abandonnee() {
+        let dir = std::env::temp_dir().join(format!("encoretube-cookies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cookies.txt");
+        let u = vec![("__Secure-1PSIDTS".to_string(), "ts2".to_string(), None)];
+        assert!(write(&p, FILE));
+        merge(&p, &u, FILE);
+        assert_eq!(values(&std::fs::read_to_string(&p).unwrap())["__Secure-1PSIDTS"], "ts2");
+        // Ce cookie renouvelé pendant la requête : la réponse en retard ne l'écrase pas
+        let neuf = FILE.replace("ts1", "neuf");
+        assert!(write(&p, &neuf));
+        merge(&p, &u, FILE);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), neuf);
+        // Déconnexion entre-temps : le fichier n'est pas recréé
+        erase(&p);
+        merge(&p, &u, FILE);
+        assert!(!p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fusion_cookie_par_cookie() {
+        let up = |n: &str, v: &str| (n.to_string(), v.to_string(), None);
+        let u = vec![up("__Secure-1PSIDTS", "ts2"), up("SIDCC", "cc2")];
+        // Un autre cookie a bougé (yt-dlp, autre réponse) : le renouvellement passe quand même
+        let autre = format!("{FILE}.youtube.com\tTRUE\t/\tTRUE\t1900000000\tYSC\tx\n");
+        assert_eq!(still_valid(&autre, FILE, &u), u);
+        // Renouvelé entre-temps : celui-là seulement est laissé
+        assert_eq!(still_valid(&FILE.replace("ts1", "neuf"), FILE, &u), vec![up("SIDCC", "cc2")]);
+        // Absent au début de la requête et ajouté depuis : pas écrasé
+        let ajoute = format!("{FILE}.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSIDCC\tcc1\n");
+        assert_eq!(still_valid(&ajoute, FILE, &u), vec![up("__Secure-1PSIDTS", "ts2")]);
+        // Autre session (autre compte) : rien, même un cookie absent des deux côtés
+        let compte = FILE.replace("ancien", "autre-compte");
+        assert!(still_valid(&compte, FILE, &u).is_empty());
+        assert!(!same_session(&compte, FILE) && same_session(&autre, FILE));
     }
 
     #[test]

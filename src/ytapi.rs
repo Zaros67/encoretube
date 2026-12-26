@@ -22,7 +22,8 @@ impl YtApi {
     }
 
     /// Lit cookies.txt (format Netscape) : seulement les cookies YouTube
-    fn read_cookies(&self) -> Result<HashMap<String, String>, String> {
+    /// (avec le texte lu, pour repérer un fichier changé pendant la requête)
+    fn read_cookies(&self) -> Result<(HashMap<String, String>, String), String> {
         let text = std::fs::read_to_string(&self.cookies).map_err(|_| "cookies.txt introuvable".to_string())?;
         let mut map = HashMap::new();
         for line in text.lines() {
@@ -38,7 +39,7 @@ impl YtApi {
         if map.is_empty() {
             return Err("cookies.txt ne contient aucun cookie YouTube".into());
         }
-        Ok(map)
+        Ok((map, text))
     }
 
     fn post(&self, endpoint: &str, body: Value) -> Result<Value, String> {
@@ -50,13 +51,13 @@ impl YtApi {
     fn post_with(&self, endpoint: &str, body: Value, auth_needed: bool) -> Result<Value, String> {
         let start = std::time::Instant::now();
         match self.send(endpoint, body.clone(), auth_needed) {
-            Err(e) if auth_needed && e.contains("refuse la connexion") && crate::login::refresh(start) => self.send(endpoint, body, auth_needed),
+            Err(e) if auth_needed && e.contains("refuse la connexion") && crate::login::refresh(start, "session refusée par l'API de YouTube") => self.send(endpoint, body, auth_needed),
             r => r,
         }
     }
 
     fn send(&self, endpoint: &str, mut body: Value, auth_needed: bool) -> Result<Value, String> {
-        let cookies = if auth_needed { self.read_cookies()? } else { HashMap::new() };
+        let (cookies, seen) = if auth_needed { self.read_cookies()? } else { Default::default() };
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut auth = Vec::new();
         for (name, label) in [("SAPISID", "SAPISIDHASH"), ("__Secure-1PAPISID", "SAPISID1PHASH"), ("__Secure-3PAPISID", "SAPISID3PHASH")] {
@@ -74,7 +75,8 @@ impl YtApi {
             "client": { "clientName": "WEB_REMIX", "clientVersion": CLIENT_VERSION, "hl": "fr", "gl": "FR" }
         });
         let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
-        let mut req = ureq::post(&url)
+        let mut req = crate::tools::http_api()
+            .post(&url)
             .header("Content-Type", "application/json")
             .header("Origin", ORIGIN)
             .header("X-Origin", ORIGIN)
@@ -96,7 +98,7 @@ impl YtApi {
                 // Cookies de session renouvelés par Google : on les garde, comme un navigateur
                 // (jamais ceux d'une réponse « déconnecté », qui abîmeraient la session)
                 if auth_needed {
-                    crate::cookies::merge(&self.cookies, &updates);
+                    crate::cookies::merge(&self.cookies, &updates, &seen);
                 }
                 Ok(v)
             }

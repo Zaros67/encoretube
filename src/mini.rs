@@ -124,16 +124,16 @@ impl Mini {
                 (r, ui.interact(r, ui.scope_id().with(("mini", salt)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand))
             };
             let right = rect.right();
-            let (pr, prev) = btn(ui, right - 96.0, 26.0, "prev");
+            let (pr, prev) = btn(ui, right - 96.0, 28.0, "prev");
             let (plr, play) = btn(ui, right - 62.0, 34.0, "play");
-            let (nr, next) = btn(ui, right - 28.0, 26.0, "next");
+            let (nr, next) = btn(ui, right - 28.0, 28.0, "next");
             let p = ui.painter();
-            k::paint_icon_at(p, pr.shrink(7.0), Icon::Prev, if prev.hovered() { TEXT } else { TEXT_WEAK });
+            k::paint_icon_at(p, pr.shrink(8.0), Icon::Prev, if prev.hovered() { TEXT } else { TEXT_WEAK });
             p.circle_filled(plr.center(), 17.0, if play.hovered() { Color32::from_rgb(225, 226, 230) } else { TEXT });
             let inner = plr.shrink(11.0);
             let inner = if st.paused { inner.translate(egui::vec2(1.0, 0.0)) } else { inner };
             k::paint_icon_at(p, inner, if st.paused || track.is_none() { Icon::Play } else { Icon::Pause }, Color32::from_rgb(10, 10, 12));
-            k::paint_icon_at(p, nr.shrink(7.0), Icon::Next, if next.hovered() { TEXT } else { TEXT_WEAK });
+            k::paint_icon_at(p, nr.shrink(8.0), Icon::Next, if next.hovered() { TEXT } else { TEXT_WEAK });
             if prev.clicked() {
                 self.send(Cmd::Prev);
             }
@@ -147,8 +147,10 @@ impl Mini {
             // Coin haut droit : agrandir (retour à la grande fenêtre) et fermer
             let er = Rect::from_center_size(egui::pos2(right - 38.0, rect.top() + 13.0), egui::vec2(16.0, 16.0));
             let cr = Rect::from_center_size(egui::pos2(right - 16.0, rect.top() + 13.0), egui::vec2(16.0, 16.0));
-            let expand = ui.interact(er, ui.scope_id().with(("mini", "expand")), Sense::click()).on_hover_text(crate::i18n::tr("Ouvrir EncoreTube"));
-            let close = ui.interact(cr, ui.scope_id().with(("mini", "close")), Sense::click()).on_hover_text(crate::i18n::tr("Fermer"));
+            // Zones cliquables de 22 × 20 px autour d'icônes dessinées sur 16 px (elles se touchent sans se chevaucher)
+            let hit = egui::vec2(3.0, 2.0);
+            let expand = ui.interact(er.expand2(hit), ui.scope_id().with(("mini", "expand")), Sense::click()).on_hover_text(crate::i18n::tr("Ouvrir EncoreTube"));
+            let close = ui.interact(cr.expand2(hit), ui.scope_id().with(("mini", "close")), Sense::click()).on_hover_text(crate::i18n::tr("Fermer"));
             let p = ui.painter();
             k::paint_icon_at(p, er.shrink(2.0), Icon::Mini, if expand.hovered() { TEXT } else { TEXT_WEAK });
             k::paint_icon_at(p, cr.shrink(3.5), Icon::Close, if close.hovered() { TEXT } else { TEXT_WEAK });
