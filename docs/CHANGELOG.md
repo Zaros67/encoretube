@@ -1,3 +1,6 @@
+## v1.0.10 (2026-12-27)
+- Discord : plus rien d'affiché quand la musique est en pause ou que la file est terminée ; le titre revient à la reprise, avec le bon minutage.
+
 ## v1.0.9 (2026-12-26)
 
 - Écoute hors ligne : bouton « Télécharger » sur une playlist ou les titres likés, un titre à la fois ; suppression depuis la liste ou les Réglages.

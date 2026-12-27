@@ -1534,6 +1534,14 @@ impl Engine {
         if self.discord_id.trim().is_empty() {
             return;
         }
+        // En pause : rien d'affiché, sinon Discord compte le temps comme une écoute.
+        // La connexion reste ouverte pour réafficher le titre dès la reprise.
+        if paused {
+            if self.discord.as_mut().is_some_and(|c| c.clear_activity().is_err()) {
+                self.discord = None;
+            }
+            return;
+        }
         if self.discord.is_none() {
             if let Some(t) = self.discord_retry {
                 if t.elapsed() < Duration::from_secs(30) {
@@ -1551,14 +1559,13 @@ impl Engine {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let thumb = track.thumbnail();
         let url = track.url();
-        let state = if paused { crate::i18n::trf("{} · en pause", &[&track.artist]) } else { track.artist.clone() };
         let mut act = activity::Activity::new()
             .activity_type(activity::ActivityType::Listening)
             .details(track.title.as_str())
-            .state(state)
+            .state(track.artist.as_str())
             .assets(activity::Assets::new().large_image(thumb.as_str()).large_text(track.title.as_str()))
             .buttons(vec![activity::Button::new(tr("Écouter sur YouTube Music"), url.as_str())]);
-        if !paused && dur > 0.0 {
+        if dur > 0.0 {
             let start = now - pos as i64;
             act = act.timestamps(activity::Timestamps::new().start(start).end(start + dur as i64));
         }

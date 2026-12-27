@@ -323,7 +323,6 @@ fn en(fr: &str) -> Option<&'static str> {
         "Pas de sortie audio : {}" => "No audio output: {}",
         "YouTube demande une pause : nouvel essai dans {} min." => "YouTube asked for a pause: retrying in {} min.",
         "Préparation de yt-dlp en cours, réessaie dans un instant." => "Preparing yt-dlp, try again in a moment.",
-        "{} · en pause" => "{} · paused",
         "« {} » : Direct non pris en charge" => "\"{}\": live streams are not supported",
         "« {} » : aucun format audio lisible, titre ignoré." => "\"{}\": no playable audio format, skipped.",
         "Chargement impossible" => "Couldn't load",
